@@ -9,7 +9,7 @@ description = "Health supervision kernel for AI-agent background tasks: batch / 
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "longwatch contributors" }]
+authors = [{ name = "seasonzheng0210" }]
 keywords = ["ai-agent", "mcp", "process-supervisor", "observability", "watchdog"]
 classifiers = [
     "Programming Language :: Python :: 3",

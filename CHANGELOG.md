@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- README 新增「给 AI Agent 的接入指令」：agent 读到本节后按步骤写入本平台 MCP 连接器（WorkBuddy / Claude Code / Cursor / Cline / Zed / Codex 等）、重载验证，并给用户输出用法说明
+
 ## 0.1.0 (2026-12-16)
 
 首个公开版本。

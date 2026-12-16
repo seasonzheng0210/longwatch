@@ -99,6 +99,8 @@ pip install -e .
 
 ## 快速开始（CLI）
 
+> 下文用 `longwatch` 命令；没执行 `pip install -e .` 时用 `python -m longwatch.cli` 代替。
+
 ```bash
 # 启动并看护
 longwatch run --kind=service --health=http://127.0.0.1:8877/ -- python serve_videos.py 8877

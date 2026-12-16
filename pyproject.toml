@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "longwatch"
+version = "0.1.0"
+description = "Health supervision kernel for AI-agent background tasks: batch / service / watch semantics, multi-signal probes, log fingerprints, auto-recovery and MCP tools."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "longwatch contributors" }]
+keywords = ["ai-agent", "mcp", "process-supervisor", "observability", "watchdog"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Topic :: System :: Monitoring",
+]
+dependencies = []
+
+[project.optional-dependencies]
+# 自动发现（autopilot）与实时报告在 Windows 上需要 psutil 拿完整命令行；
+# 缺失时降级为 netstat（只能观察，不能自动重启）。
+psutil = ["psutil>=5.9"]
+
+[project.scripts]
+longwatch = "longwatch.cli:main"
+longwatch-mcp = "longwatch.mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["longwatch*"]

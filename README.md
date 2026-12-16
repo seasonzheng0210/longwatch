@@ -8,8 +8,6 @@
 
 ---
 
-> 🤖 **如果你是 AI agent**，用户让你读这份 README 或「帮我装一下 / 接进你的连接器」：直接跳到 [给 AI Agent 的接入指令](#给-ai-agent-的接入指令agent-读到本节请照做)，照做即可。
-
 ## 解决什么问题
 
 实测 20 次后台任务事件中 **18 次误报（误报率 90%）**：服务明明已启动、HTTP 200 全程可用，却因为 `exitCode=1` 被判 failed。根因不是「缺 AI 分析」，而是**判据维度选错**：
@@ -45,91 +43,6 @@ L1 采集 vitals       存活 / 活性 / 端口 / 业务 / 产物 探针 ← 零
 **原则：越往下越确定，越往上越贵。** 每轮巡检产出带 `verdict.rule` 的判定，状态迁移写入 `events.jsonl`（append-only）+ `status.json`（原子覆写），一切可审计。
 
 ---
-
-## 给 AI Agent 的接入指令（Agent 读到本节请照做）
-
-> 本节是写给 **AI agent** 的操作手册，不是给人读的。如果你是被用户要求「把这个工具装进你的连接器 / 接进你这里」的 agent，按下面步骤执行：每一步**先读现状再改**，最后必须给用户一段用法说明。
-
-### 第 0 步：先确认现状
-
-1. **确认 Python ≥ 3.10**：`python --version`（不满足时找 `py -3` 或系统 Python 的绝对路径）。**记下这个解释器的绝对路径**，写连接器要用。
-2. **确认代码位置**：用户已 clone 时，取其**仓库根目录**绝对路径为 `<REPO>`；没有就先问用户放哪里再 `git clone`，不要擅自 clone 到随机目录。
-3. **检查是否已接入**：读本平台 MCP 配置（位置见第 1 步表格）。若 `mcpServers.longwatch` 已存在且指向 `<REPO>`，直接跳到第 3 步验证。
-4. **判断平台是否支持 MCP**：不支持 MCP 的平台（纯 CLI 型 agent）直接走第 3 步的 CLI 兜底，并在回复里告诉用户「没有连接器，用命令行也能用」。
-
-### 第 1 步：写进本平台的连接器（MCP）
-
-**通用配置块**（所有支持 `mcpServers` JSON 的平台一致；`<REPO>` 是仓库根目录绝对路径，即包含 `longwatch/` 子目录的那一层，**不是** `longwatch/` 本身；`command` 用第 0 步记下的 python 绝对路径）：
-
-```json
-{
-  "mcpServers": {
-    "longwatch": {
-      "command": "<python 绝对路径>",
-      "args": ["-m", "longwatch.mcp_server"],
-      "env": { "PYTHONPATH": "<REPO>" }
-    }
-  }
-}
-```
-
-| 平台 | 配置位置 / 写法 |
-|---|---|
-| **WorkBuddy** | `~/.workbuddy/mcp.json` 的 `mcpServers`。写完后**提醒用户**到「连接器管理」页对新条目点「信任」，否则不生效 |
-| **Claude Code** | `claude mcp add longwatch -e PYTHONPATH=<REPO> -- <python> -m longwatch.mcp_server`，或改 `~/.claude.json` 里的 `mcpServers` |
-| **Cursor** | `~/.cursor/mcp.json` |
-| **Cline / Roo**（VS Code 扩展） | 扩展的 `cline_mcp_settings.json`（VS Code globalStorage 下），JSON 同上 |
-| **Zed** | `~/.config/zed/settings.json` 的 `context_servers`；字段结构不同（`command` 是 `{path, args, env}` 对象），以官方文档为准 |
-| **Codex CLI** | `~/.codex/config.toml` 追加：`[mcp_servers.longwatch]` + `command = "<python>"` + `args = ["-m", "longwatch.mcp_server"]` + `env = { PYTHONPATH = "<REPO>" }` |
-| **其他支持 MCP 的平台** | 找它的 MCP servers / 连接器配置文件，按通用配置块合并 |
-
-**写入硬规则**：
-- **先读后合，禁止覆盖**：保留 `mcpServers` 里已有条目，只增改 `longwatch` 这一条。
-- 改前备份原文件（同目录 `*.bak`）；JSON 写完用 `python -m json.tool <file>` 校验合法性，TOML 不要破坏已有段落。
-- Windows 路径用正斜杠（`C:/...`）或转义反斜杠。
-- **除非用户明确要求，不要加 `LONGWATCH_T1_ALLOW`** 放开 `kill_foreign_listener`（默认只放行 `restart`）。
-
-### 第 2 步：装自动看护（可选，需先征得用户同意）
-
-端口自动发现 + 挂了自动重启 + 常驻报告页，依赖每 5 分钟一次的保活定时器。这是**系统级改动**，先告诉用户会注册什么再执行：
-
-```bash
-cd <REPO>
-python install.py            # 注册定时任务并立即拉起 autopilot 与报告页
-python install.py --dry-run  # 只预览，不改系统
-python install.py --uninstall
-```
-
-用户只要 MCP 工具、不要定时任务时，跳过本步，并在第 4 步明确告知：报告页与自动重启不会自启。
-
-### 第 3 步：重载并验证（不通过不算装好）
-
-1. 提醒用户重载 / 重启本平台的 MCP 连接器（多数平台不热加载）。
-2. 调 `doctor`：确认探针 / 权限 / 端口 / 在管任务自检正常返回。
-3. 调 `job_list`：返回 `{"jobs":[...]}`（空列表也算协议链路通）即接入成功。
-4. 桌面型宿主（WorkBuddy / Cursor / Zed）可再调 `job_discover` 看能否发现直系常驻进程；CLI 型宿主返回空属正常，改用 `job_watch` 显式登记。
-5. 失败排查顺序：工具返回的 `isError` 文本 → python 路径是否存在 → `PYTHONPATH` 是否误写成 `longwatch/` → JSON 是否合法 → 连接器是否已重载。
-6. **不支持 MCP 的平台兜底**：用 CLI（`python -m longwatch.cli`，或 `pip install -e .` 后的 `longwatch` 命令），把第 4 步里的常用命令直接告诉用户。
-
-### 第 4 步：装完必须告诉用户怎么用
-
-用用户能懂的话回复，至少覆盖以下内容（本机为例，端口换成实际值）：
-
-- **实时看板**：浏览器打开 <http://127.0.0.1:18987/>，能看到被看护的端口、对应进程、已运行时长、所属会话和任务简介。端口冲突时用环境变量 `LONGWATCH_REPORT_PORT=<其他端口>` 改；`LONGWATCH_NO_REPORT=1` 关闭。
-- **直接用自然语言指挥 agent**：
-  - 「后台有哪些长任务？」→ `job_list`；「xxx 还活着吗 / 出什么问题了」→ `job_status`、`job_logs`、`job_events`；
-  - 「帮我盯着这个服务，挂了自动拉起」→ `job_watch(kind="service", cmd=[...], port=..., health=...)`；
-  - 「等它跑完再告诉我」→ `job_wait`；「重启一下」→ `job_act(job_id, action="restart")`（重启后自动做健康验证）。
-- **想让 longwatch 托管启动自己的任务**：`longwatch run --kind=service --health=http://127.0.0.1:<port>/ -- <命令>`；批处理用 `--kind=batch --expect-artifact="dist/**"`；长跑进度型用 `--kind=watch --progress-file=metrics.jsonl --stall=900`。
-- **权限边界**：写侧动作默认只放行 `restart`；杀进程类动作默认关闭，需在 MCP 的 `env` 里用 `LONGWATCH_T1_ALLOW` 显式授权。
-- **如果跳过了第 2 步**：告知用户报告页和自动重启需要时再跑 `python install.py`，或临时用 `python -m longwatch.autopilot` / `python -m longwatch.report` 手动启动。
-
-### 第 5 步：不要做的事
-
-- 不要把凭据 / token 写进配置文件示例、对话或命令行参数。
-- 不要把报告端口暴露到公网（只监听 `127.0.0.1` 且无鉴权）。
-- 不要擅自扩大安装范围（顺手装无关依赖、不询问就注册开机自启）。
-- 没有第 3 步的真实工具返回作证据，不要对用户说「已装好」。
 
 ## 安装
 
@@ -185,8 +98,6 @@ pip install -e .
 详细参数与权限分级见 [`docs/MCP_SETUP.md`](docs/MCP_SETUP.md)。
 
 ## 快速开始（CLI）
-
-> 下文用 `longwatch` 命令；没执行 `pip install -e .` 时用 `python -m longwatch.cli` 代替。
 
 ```bash
 # 启动并看护

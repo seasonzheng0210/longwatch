@@ -1,0 +1,26 @@
+# Changelog
+
+## 0.1.0 (2026-12-16)
+
+首个公开版本。
+
+### 核心
+- 三种 Job 语义：`batch` / `service` / `watch`
+- L1 多信号探针（存活 / 端口 / HTTP 健康 / 端口归属 / 产物 / 进度），L2 日志指纹归一化（30KB → 200B），L3 规则分诊（每条判定带 `verdict.rule`），LLM 仅作未知场景的可选兜底
+- 原子状态文件 `status.json` + append-only `events.jsonl`，全部可审计
+- 动作分级 `T1/T2/T3` + 重启后健康验证闭环
+
+### 接入
+- CLI：`run` / `status` / `events` / `tail` / `act` / `explain` / `watch` / `doctor` / `discover` / `prune`
+- MCP server（零 SDK 依赖，手写 JSON-RPC 2.0 over stdio）：9 个工具 `job_list` / `job_status` / `job_logs` / `job_events` / `job_act` / `job_wait` / `job_watch` / `job_discover` / `doctor`
+- 宿主进程树发现 `discover`（`--root` 可换平台：WorkBuddy / Cursor / VS Code / Zed / Windsurf）
+
+### 无人值守
+- `autopilot`：零配置动态发现本机任务监听端口并接管（不写死端口），失败自动重启并验证，主动退出/到达上限后退场归档
+- `keepalive`：由系统定时器（Windows 计划任务 / systemd user timer / launchd）每 5 分钟保活
+- 实时看护报告（HTML，默认 `127.0.0.1:18987`，每 2 秒刷新）：端口 / 进程 / 已运行时长 / 关联会话任务 / 任务简介
+- 一键安装器 `install.py`（Windows / Linux / macOS）
+
+### 质量
+- 零第三方依赖（`psutil` 为可选依赖）
+- 159 个单元测试（unittest），覆盖探针、分诊、MCP 协议、watchdog、autopilot、报告与安装器

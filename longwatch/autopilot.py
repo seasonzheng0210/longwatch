@@ -116,6 +116,29 @@ def _is_interpreter(proc: dict) -> bool:
     return base in _INTERP_NAMES
 
 
+def _is_stdin_interpreter(proc: dict) -> bool:
+    """解释器没有可重放的脚本参数：`python -`（脚本经 stdin 传入）/ 仅解释器 / 仅 flag。
+
+    实测事故（2026-12-17 wb-18931）：任务用 `python - <<EOF` 跑的内联脚本监听端口，
+    被误接管并在判失败后按 argv 重启；`python -` 无 stdin 只能拉起空 REPL，循环报
+    WinError 123，单个重启日志涨到 118GB。此类进程不接管、不重启，只读观察。
+
+    可重放的例子（返回 False）：`python serve.py 8879`、`python -m pkg.mod`、
+    `python -c CODE`、`node app.js`、`node -e CODE`。
+    """
+    if not _is_interpreter(proc):
+        return False
+    argv = [str(a) for a in (proc.get("cmdline") or proc.get("argv") or [])]
+    if not argv:
+        return False
+    args = [a for a in argv[1:] if a != ""]
+    if not args:
+        return True  # 裸解释器 = REPL
+    if any(a == "-" for a in args):
+        return True  # stdin 脚本 / REPL
+    return all(a.startswith("-") for a in args)  # 只有 flag（如 python -i）
+
+
 def _is_installed(exe_or_cmd: str) -> bool:
     e = _norm(exe_or_cmd)
     return any(e.startswith(p) for p in _INSTALLED_PREFIXES)
@@ -218,6 +241,8 @@ def is_workbuddy_dispatched(proc: dict, procs: dict[int, dict],
 
     if not name or name in roots_l or name in excludes:
         return False
+    if _is_stdin_interpreter(proc):
+        return False
 
     exe = _norm(proc.get("exe"))
     cmd = _norm(" ".join(proc.get("cmdline") or []))
@@ -265,6 +290,8 @@ def entry_still_eligible(entry: dict, wb_home: str | None = None) -> bool:
     """
     name = (entry.get("name") or "").lower()
     if name in {n.lower() for n in discover.DEFAULT_EXCLUDES}:
+        return False
+    if _is_stdin_interpreter(entry):
         return False
     exe = _norm(entry.get("exe"))
     cmd = _norm(" ".join(entry.get("argv") or []))
@@ -376,7 +403,8 @@ def make_spec(entry: dict) -> dict:
         "thresholds": {"stall_sec": 900, "startup_grace_sec": 0},
         "auto_discovered": True,
         "source": "autopilot",
-        "restartable": bool(argv),
+        "restartable": bool(argv) and not _is_stdin_interpreter(
+            {"name": entry.get("name"), "exe": entry.get("exe"), "argv": argv}),
         "discovered_name": entry.get("name", ""),
         "discovered_exe": entry.get("exe", ""),
     }
@@ -615,6 +643,10 @@ class AutoPilot:
                 continue
             if not e.get("argv"):
                 self._retire(job_id, "拿不到重启命令（argv 为空），退场只观察", report)
+                continue
+            if _is_stdin_interpreter(e):
+                self._retire(job_id, "重启命令来自 stdin（如 python -），无法重放，退场只观察",
+                             report)
                 continue
             if int(e.get("restarts") or 0) >= self.max_restarts:
                 self._retire(job_id, f"重启已达上限 {self.max_restarts} 次仍失败，退场", report)

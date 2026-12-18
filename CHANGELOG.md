@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- 修复 autopilot 误接管 stdin 内联脚本解释器（`python -` / 裸解释器 / 仅 flag）：不接管、不重启、在管条目复核退场，重启前二次拦截；杜绝重启成空 REPL 后刷爆日志
 - README 新增「给 AI Agent 的接入指令」：agent 读到本节后按步骤写入本平台 MCP 连接器（WorkBuddy / Claude Code / Cursor / Cline / Zed / Codex 等）、重载验证，并给用户输出用法说明
 
 ## 0.1.0 (2026-12-16)

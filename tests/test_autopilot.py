@@ -543,5 +543,71 @@ class TestHardenedEligibility(unittest.TestCase):
             shutil.rmtree(home, ignore_errors=True)
 
 
+class TestStdinInterpreterGuard(unittest.TestCase):
+    """事故回归（2026-12-17 wb-18931）：`python -`（stdin 脚本）被误接管 → 重启成空
+    REPL → 循环报 WinError 123 → 单个日志涨到 118GB。此类进程不得接管/重启。"""
+
+    def setUp(self):
+        self.wb_home = os.path.expanduser("~/.workbuddy")
+
+    def test_stdin_repl_interpreter_excluded_from_discovery(self):
+        p = {"pid": 210, "ppid": 9999, "name": "python.exe",
+             "exe": r"C:\Python314\python.exe",
+             "cmdline": [r"C:\Python314\python.exe", "-"],
+             "cwd": r"C:\Users\Administrator\.workbuddy\spaces\x",
+             "create_time": 1.0}
+        self.assertFalse(autopilot.is_workbuddy_dispatched(
+            p, {210: p}, wb_home=self.wb_home))
+        self.assertEqual(autopilot.discover_listening(
+            procs={210: p}, listening={210: {18931}}, wb_home=self.wb_home), [])
+
+    def test_bare_interpreter_and_flag_only_excluded(self):
+        for cmd in ([r"C:\Python314\python.exe"],
+                    [r"C:\Python314\python.exe", "-u"],
+                    [r"C:\Python314\python.exe", "-u", "-"],
+                    [r"node.exe", "-"]):
+            name = "node.exe" if "node" in cmd[0].lower() else "python.exe"
+            proc = {"name": name, "exe": cmd[0], "cmdline": cmd}
+            self.assertTrue(autopilot._is_stdin_interpreter(proc), cmd)
+
+    def test_replayable_interpreters_not_excluded(self):
+        for cmd in ([r"C:\Python314\python.exe", "serve.py", "8879"],
+                    [r"C:\Python314\python.exe", "-m", "longwatch.mcp_server"],
+                    [r"C:\Python314\python.exe", "-c", "import http.server"],
+                    [r"node.exe", r"C:\app\server.js"],
+                    [r"node.exe", "-e", "require('http')"]):
+            name = "node.exe" if "node" in cmd[0].lower() else "python.exe"
+            proc = {"name": name, "exe": cmd[0], "cmdline": cmd}
+            self.assertFalse(autopilot._is_stdin_interpreter(proc), cmd)
+
+    def test_tracked_stdin_entry_retired_not_restarted(self):
+        home = tempfile.mkdtemp()
+        try:
+            os.makedirs(os.path.join(home, "auto"), exist_ok=True)
+            os.makedirs(os.path.join(home, "jobs", "wb-18931"), exist_ok=True)
+            e = {"job_id": "wb-18931", "port": 18931, "pid": 11208,
+                 "name": "python.exe", "exe": r"C:\Python314\python.exe",
+                 "argv": [r"C:\Python314\python.exe", "-"],
+                 "cwd": r"C:\Users\Administrator\.workbuddy\spaces\x",
+                 "adopted_at": 1.0, "last_seen": 1.0, "restarts": 0}
+            with open(os.path.join(home, "auto", "state.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump({"tracked": {"wb-18931": e}}, f)
+            with mock.patch.object(vitals, "pid_alive", return_value=True), \
+                 mock.patch.object(vitals, "port_listening", return_value=False), \
+                 mock.patch.object(autopilot, "discover_listening", return_value=[]):
+                ap = autopilot.AutoPilot(home=home, discover_fn=lambda: [],
+                                         ports_managed_fn=lambda h: set(),
+                                         sleep_fn=lambda s: None)
+                rep = ap.step()
+            self.assertIn("wb-18931", [r["job_id"] for r in rep["retired"]])
+            self.assertEqual(rep["restarted"], [])
+            self.assertEqual(ap.entries, {})
+            self.assertTrue(any(x.startswith("wb-18931-")
+                                for x in os.listdir(os.path.join(home, "retired_jobs"))))
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -4,7 +4,7 @@
 
 纯 Python 标准库实现，零第三方依赖（`psutil` 为可选增强），Windows / Linux / macOS 通用。通过 **MCP** 暴露给任意 agent，另附**零配置的端口自动发现看护**与**实时 HTML 报告页**。
 
-![tests](https://img.shields.io/badge/tests-158%20passed%20%2B%201%20skipped-brightgreen) ![python](https://img.shields.io/badge/python-3.10%2B-blue) ![license](https://img.shields.io/badge/license-MIT-green)
+![tests](https://img.shields.io/badge/tests-162%20passed%20%2B%201%20skipped-brightgreen) ![python](https://img.shields.io/badge/python-3.10%2B-blue) ![license](https://img.shields.io/badge/license-MIT-green)
 
 ---
 
@@ -293,7 +293,7 @@ longwatch/
 ├── docs/
 │   ├── DESIGN.md      # 完整设计方案（数据模型 / 规则表 / 踩坑记录）
 │   └── MCP_SETUP.md   # MCP 配置、工具参数、权限分级
-└── tests/             # 159 个 unittest 用例
+└── tests/             # 163 个 unittest 用例
 ```
 
 ## 测试
@@ -302,7 +302,7 @@ longwatch/
 python -m unittest discover -s tests
 ```
 
-159 tests（158 passed + 1 skipped，POSIX 专属用例在 Windows 跳过），覆盖探针 / 分诊 / 动作闭环、MCP 协议、watchdog 自动复活、daemon 降级、`--expect-artifact` 端到端、discover 进程树发现、autopilot（判定 / 第三方排除 / 接管 / 重启验证 / 退场归档 / 多端口去重 / 在管复核）、实时报告（摘要提取 / 会话归属 / HTML 转义 / HTTP 路由）与安装器。
+163 tests（162 passed + 1 skipped，POSIX 专属用例在 Windows 跳过），覆盖探针 / 分诊 / 动作闭环、MCP 协议、watchdog 自动复活、daemon 降级、`--expect-artifact` 端到端、discover 进程树发现、autopilot（判定 / 第三方排除 / 接管 / 重启验证 / 退场归档 / 多端口去重 / 在管复核）、实时报告（摘要提取 / 会话归属 / HTML 转义 / HTTP 路由）与安装器。
 
 ## 与现有方案的区别
 

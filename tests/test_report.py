@@ -302,6 +302,50 @@ class TestListServices(unittest.TestCase):
         self.assertFalse(g["listening"])
         self.assertEqual(g["managed_by"], "guard")
 
+    def test_portless_autopilot_task_reported(self):
+        """无端口长任务（剪辑脚本）也要进报告：port=None / portless=True，不显示死任务。"""
+        state_path = os.path.join(self.home, "auto", "state.json")
+        with open(state_path, encoding="utf-8") as f:
+            st = json.load(f)
+        st["tracked"]["wb-np-600"] = {
+            "job_id": "wb-np-600", "port": None, "portless": True, "pid": 600,
+            "name": "python.exe", "exe": "C:/Python314/python.exe",
+            "argv": ["C:/Python314/python.exe", "edit_cut.py"],
+            "cwd": "C:/Users/x/.workbuddy/2026-12-19-14-52-41",
+            "adopted_at": 950.0, "restarts": 0,
+        }
+        st["tracked"]["wb-np-601"] = {
+            "job_id": "wb-np-601", "port": None, "portless": True, "pid": 601,
+            "name": "python.exe", "argv": ["python", "dead_task.py"],
+            "cwd": "C:/x", "adopted_at": 950.0, "restarts": 0,
+        }
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump(st, f)
+        self.procs[600] = {
+            "pid": 600, "ppid": 1, "name": "python.exe", "exe": "C:/Python314/python.exe",
+            "cmdline": ["C:/Python314/python.exe", "edit_cut.py"],
+            "cwd": "C:/Users/x/.workbuddy/2026-12-19-14-52-41", "create_time": 900.0,
+        }
+        with mock.patch("longwatch.vitals.pid_alive", side_effect=lambda pid: pid == 600):
+            services = report.list_services(self.home, now=1000.0,
+                                            procs=self.procs, listening=self.listening)
+        tasks = [s for s in services if s.get("portless")]
+        self.assertEqual([s["job_id"] for s in tasks], ["wb-np-600"])  # 601 已死被跳过
+        t = tasks[0]
+        self.assertIsNone(t["port"])
+        self.assertFalse(t["listening"])
+        self.assertEqual(t["managed_by"], "autopilot")
+        self.assertEqual(t["state"], "healthy")
+        self.assertEqual(t["uptime_sec"], 100.0)
+        html = report.render_html({"generated_at": 1000.0, "generated_str": "x",
+                                   "current_session": None, "summary": {}, "services": services})
+        self.assertIn("无端口", html)
+        self.assertIn("wb-np-600", html)
+
+        data = report.collect(self.home, now=1000.0, sessions=[], services=services,
+                              current_sid=None)
+        self.assertEqual(data["summary"]["portless"], 1)
+
 
 class TestRenderHtml(unittest.TestCase):
 

@@ -32,6 +32,15 @@ longwatch 自己。已在 guard.json 固定看护或有存活看护器的端口�
     发现是动态的（端口/进程数不定），集中到一个 loop 才能保证同一端口不会被两个
     看护器重复管理，也省掉 N 个常驻 python 进程。
 
+自指标记 `_SELF_MARKERS` 含 `longwatch.autopilot/cli/keepalive/mcp_server/report`
+
+无端口长任务（`wb-np-<pid>`）：
+    扫描会话 cwd / ~/.workbuddy 下的「解释器 + 可重放脚本参数」与 ffmpeg 这类
+    长时媒体进程（不含 MCP/平台助手、不含 stdin 内联脚本、不含 shell 包装），
+    存活超过 `task_min_age` 秒且没有任何监听端口 → 接管为只读看护（pid 存活
+    = healthy；退出即退场，**不自动重启**，避免重跑剪辑任务重复产出）。
+    这样「剪辑任务没监听端口」也能进报告与事件流。
+
 由 keepalive（计划任务 longwatch-keepalive，非沙箱上下文）确保存活：
     ensure_autopilot() 读 autopilot.pid → 不在就拉起（前台子进程 + 日志落盘）。
 """
@@ -41,6 +50,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -142,6 +152,155 @@ def _is_stdin_interpreter(proc: dict) -> bool:
 def _is_installed(exe_or_cmd: str) -> bool:
     e = _norm(exe_or_cmd)
     return any(e.startswith(p) for p in _INSTALLED_PREFIXES)
+
+
+# ---- 无端口长任务（剪辑/转码/批处理脚本） --------------------------------- #
+DEFAULT_TASK_MIN_AGE = 20.0
+_MEDIA_TOOLS = frozenset({"ffmpeg.exe", "ffmpeg", "handbrakecli.exe", "melt.exe"})
+# 平台内置 MCP / 助手的命令行特征（只用于无端口任务判定，不用于端口服务）
+_HELPER_TOKENS = frozenset({
+    "mcp", "mcp_server", "mcp-server", "mcp_server.py", "mcp-server.mjs",
+    "mcp-server.js", "mcp-server.cjs",
+})
+
+
+def _helper_like(proc: dict) -> bool:
+    """平台 MCP server / 内置助手（browser-mcp、cua、sheetagent、videocut mcp…）不算业务任务。"""
+    cmd = _norm(" ".join(proc.get("cmdline") or proc.get("argv") or []))
+    exe = _norm(proc.get("exe"))
+    if any(m in cmd for m in _SELF_MARKERS):
+        return True
+    if "/.workbuddy/plugins/" in cmd or "/.workbuddy/plugins/" in exe:
+        return True
+    if "run-node.cmd" in cmd or "workbuddy-cua" in cmd or "sandbox-cli" in cmd \
+            or "editor_sdk" in cmd or "browser-mcp" in cmd:
+        return True
+    for tok in cmd.split():
+        base = tok.rsplit("/", 1)[-1]
+        stem = base.rsplit(".", 1)[0] if "." in base else base
+        if stem in _HELPER_TOKENS or base in _HELPER_TOKENS \
+                or "mcp_server" in stem or "mcp-server" in stem:
+            return True
+    return False
+
+
+def _is_task_process(proc: dict) -> bool:
+    """可作为无端口长任务观察的进程：可重放 argv 的解释器脚本，或媒体编码器。"""
+    if _is_interpreter(proc):
+        return not _is_stdin_interpreter(proc)
+    name = (proc.get("name") or "").lower()
+    return name in _MEDIA_TOOLS
+
+
+def _is_task_context(proc: dict, procs: dict[int, dict],
+                     roots: tuple[str, ...] = discover.DEFAULT_ROOTS,
+                     wb_home: str | None = None) -> bool:
+    """是否 WorkBuddy 会话派发（会话 cwd / ~/.workbuddy 路径 / 父链到宿主）。"""
+    exe = _norm(proc.get("exe"))
+    cmd = _norm(" ".join(proc.get("cmdline") or []))
+    cwd = _norm(proc.get("cwd"))
+    if any(m in cmd for m in _INFRA_MARKERS) or any(m in exe for m in _INFRA_MARKERS):
+        return False
+    wb_dir = _norm(wb_home or os.path.expanduser("~/.workbuddy"))
+    if wb_dir and (wb_dir in cmd or wb_dir in exe or wb_dir in cwd):
+        return True
+    cwds = _session_cwds()
+    if cwds and (_under_any(exe, cwds) or _under_any(cwd, cwds)):
+        return True
+    roots_l = {r.lower() for r in roots}
+    seen: set[int] = set()
+    cur = proc.get("ppid")
+    depth = 0
+    while cur and cur not in seen and depth < 64:
+        seen.add(cur)
+        p = procs.get(cur)
+        if p is None:
+            return False
+        if (p.get("name") or "").lower() in roots_l:
+            return True
+        cur = p.get("ppid")
+        depth += 1
+    return False
+
+
+def _has_listening_descendant(pid: int, procs: dict[int, dict],
+                              listening: dict[int, set[int]]) -> bool:
+    """候选进程的子孙里有监听端口的 → 它是端口服务的管家，交给端口看护。"""
+    kids: dict[int, list[int]] = {}
+    for p in procs.values():
+        kids.setdefault(int(p.get("ppid") or 0), []).append(int(p.get("pid") or 0))
+    stack = list(kids.get(int(pid), []))
+    seen: set[int] = set()
+    while stack:
+        c = stack.pop()
+        if c in seen:
+            continue
+        seen.add(c)
+        if c in listening:
+            return True
+        stack.extend(kids.get(c, []))
+    return False
+
+
+def discover_portless_tasks(procs: dict | None = None, listening: dict | None = None,
+                            roots: tuple[str, ...] = discover.DEFAULT_ROOTS,
+                            wb_home: str | None = None,
+                            min_age: float = DEFAULT_TASK_MIN_AGE,
+                            now: float | None = None) -> list[dict]:
+    """当前 WorkBuddy 会话派发、**没有监听端口**的长时任务（pid 观察）。"""
+    if procs is None or listening is None:
+        procs, listening = snapshot()
+    now = time.time() if now is None else now
+    cand: dict[int, dict] = {}
+    for pid, p in procs.items():
+        pid = int(pid)
+        if pid in listening:
+            continue
+        ct = float(p.get("create_time") or 0.0)
+        if not ct or now - ct < min_age:
+            continue
+        if not _is_task_process(p) or _helper_like(p):
+            continue
+        if not _is_task_context(p, procs, roots=roots, wb_home=wb_home):
+            continue
+        cand[pid] = p
+
+    out: list[dict] = []
+    for pid, p in cand.items():
+        # 祖先已是候选 → 子进程是同一任务的内部步骤，不重复看护
+        anc = p.get("ppid")
+        seen: set[int] = set()
+        dropped = False
+        while anc and anc not in seen:
+            if int(anc) in cand:
+                dropped = True
+                break
+            seen.add(int(anc))
+            q = procs.get(int(anc))
+            anc = q.get("ppid") if q else None
+        if dropped:
+            continue
+        if _has_listening_descendant(pid, procs, listening):
+            continue
+        out.append({
+            "pid": pid,
+            "name": p.get("name") or "",
+            "exe": p.get("exe") or "",
+            "cmdline": list(p.get("cmdline") or []),
+            "cwd": p.get("cwd") or "",
+            "create_time": float(p.get("create_time") or 0.0),
+        })
+    out.sort(key=lambda t: (t["create_time"], t["pid"]))
+    return out
+
+
+def portless_entry_eligible(entry: dict) -> bool:
+    """已在管的无端口任务复核：仍是合法任务进程且不是平台助手。"""
+    proc = {"name": entry.get("name"), "exe": entry.get("exe"),
+            "cmdline": entry.get("argv") or []}
+    if _helper_like(proc) or not _is_task_process(proc):
+        return False
+    return True
 
 
 def _norm(p: str | None) -> str:
@@ -288,6 +447,8 @@ def entry_still_eligible(entry: dict, wb_home: str | None = None) -> bool:
     只有「第三方的、非 .workbuddy 的、非解释器的」进程才判 False ——
     这类条目一旦被历史误抓，必须主动剔除，避免继续被看护/被重启。
     """
+    if entry.get("portless"):
+        return portless_entry_eligible(entry)
     name = (entry.get("name") or "").lower()
     if name in {n.lower() for n in discover.DEFAULT_EXCLUDES}:
         return False
@@ -393,17 +554,24 @@ def ports_managed_elsewhere(home: str = HOME) -> set[int]:
 def make_spec(entry: dict) -> dict:
     """由 tracked entry 生成 longwatch job spec（结构与 cli._spec_from_args 对齐）。"""
     argv = list(entry.get("argv") or [])
+    portless = bool(entry.get("portless"))
+    if portless:
+        probes = {"pid": int(entry["pid"])}
+    else:
+        probes = {"pid": int(entry["pid"]), "port": int(entry["port"])}
     return {
         "job_id": entry["job_id"],
         "kind": "service",
         "argv": argv,
         "cwd": entry.get("cwd") or "",
         "started_at": entry.get("adopted_at") or time.time(),
-        "probes": {"pid": int(entry["pid"]), "port": int(entry["port"])},
+        "probes": probes,
         "thresholds": {"stall_sec": 900, "startup_grace_sec": 0},
         "auto_discovered": True,
-        "source": "autopilot",
-        "restartable": bool(argv) and not _is_stdin_interpreter(
+        "source": "autopilot-portless" if portless else "autopilot",
+        "portless": portless,
+        # 无端口任务只读观察，不自动重启（重跑剪辑/转码可能重复产出）
+        "restartable": (not portless) and bool(argv) and not _is_stdin_interpreter(
             {"name": entry.get("name"), "exe": entry.get("exe"), "argv": argv}),
         "discovered_name": entry.get("name", ""),
         "discovered_exe": entry.get("exe", ""),
@@ -437,7 +605,10 @@ class AutoPilot:
                  backoff: float = DEFAULT_BACKOFF,
                  log_cb=None, discover_fn=None, restart_fn=None,
                  ports_managed_fn=None, sleep_fn=time.sleep,
-                 manage_report: bool = False):
+                 manage_report: bool = False,
+                 adopt_tasks: bool = True,
+                 task_min_age: float = DEFAULT_TASK_MIN_AGE,
+                 task_discover_fn=None):
         self.home = os.path.expanduser(home)
         self.interval = float(interval)
         self.max_restarts = int(max_restarts)
@@ -445,6 +616,16 @@ class AutoPilot:
         self.backoff = float(backoff)
         self.log_cb = log_cb
         self._discover = discover_fn or discover_listening
+        # 测试注入 discover_fn 时默认不扫真实机器上的无端口任务（保持用例可重放）；
+        # 生产路径（discover_fn=None）才启用真实任务发现。
+        if task_discover_fn is not None:
+            self._discover_tasks = task_discover_fn
+        elif discover_fn is None and adopt_tasks:
+            self._discover_tasks = lambda: discover_portless_tasks(min_age=self.task_min_age)
+        else:
+            self._discover_tasks = lambda: []
+        self.task_min_age = float(task_min_age)
+        self.adopt_tasks = bool(adopt_tasks)
         self._restart_proc = restart_fn or (lambda e: _default_restart(e, self.home))
         self._ports_managed = ports_managed_fn or ports_managed_elsewhere
         self._sleep = sleep_fn
@@ -474,7 +655,8 @@ class AutoPilot:
         tracked = data.get("tracked") if isinstance(data, dict) else None
         if isinstance(tracked, dict):
             for job_id, e in tracked.items():
-                if isinstance(e, dict) and e.get("port") and e.get("pid"):
+                if isinstance(e, dict) and e.get("pid") \
+                        and (e.get("port") or e.get("portless")):
                     e.setdefault("job_id", job_id)
                     self.entries[job_id] = e
 
@@ -547,7 +729,8 @@ class AutoPilot:
             report["retired"].append({"job_id": job_id, "reason": reason})
 
     # ---- 一轮 ----
-    def step(self, services: list[dict] | None = None, now: float | None = None) -> dict:
+    def step(self, services: list[dict] | None = None, now: float | None = None,
+             tasks: list[dict] | None = None) -> dict:
         now = time.time() if now is None else now
         if services is None:
             try:
@@ -555,6 +738,17 @@ class AutoPilot:
             except Exception as e:  # noqa: BLE001
                 services = []
                 self._log(f"[autopilot] 发现失败（不影响在管条目）：{e}")
+            if tasks is None:
+                if self.adopt_tasks:
+                    try:
+                        tasks = self._discover_tasks()
+                    except Exception as e:  # noqa: BLE001
+                        tasks = []
+                        self._log(f"[autopilot] 无端口任务发现失败（不影响在管条目）：{e}")
+                else:
+                    tasks = []
+        elif tasks is None:
+            tasks = []
         try:
             managed = set(self._ports_managed(self.home))
         except Exception:  # noqa: BLE001
@@ -623,6 +817,40 @@ class AutoPilot:
                       f"argv={' '.join(e['argv'])[:120]}")
             report["adopted"].append({"job_id": job_id, "pid": e["pid"], "port": port})
 
+        # 1b) 无端口长任务接管（wb-np-<pid>）：只做 pid 存活观察
+        if tasks:
+            tracked_pids = {int(e.get("pid") or 0) for e in self.entries.values()}
+            svc_pids = {int(s.get("pid") or 0) for s in services}
+            for t in tasks:
+                tpid = int(t.get("pid") or 0)
+                if not tpid or tpid in svc_pids or tpid in tracked_pids:
+                    continue
+                job_id = f"{JOB_PREFIX}np-{tpid}"
+                if job_id in self.entries:
+                    continue
+                e = {
+                    "job_id": job_id,
+                    "port": None,
+                    "portless": True,
+                    "pid": tpid,
+                    "name": t.get("name", ""),
+                    "exe": t.get("exe", ""),
+                    "argv": list(t.get("cmdline") or []),
+                    "cwd": t.get("cwd") or "",
+                    "adopted_at": now,
+                    "last_seen": now,
+                    "restarts": 0,
+                    "last_restart_at": 0.0,
+                }
+                self.entries[job_id] = e
+                tracked_pids.add(tpid)
+                self._ensure_job(e)
+                self._save_state()
+                self._log(f"[autopilot] 接管无端口任务 {job_id} pid={tpid} "
+                          f"argv={' '.join(e['argv'])[:120]}")
+                report["adopted"].append({"job_id": job_id, "pid": tpid, "port": None,
+                                          "portless": True})
+
         # 2) 巡检 + 动作
         for job_id, e in list(self.entries.items()):
             job = self._ensure_job(e)
@@ -638,6 +866,16 @@ class AutoPilot:
                 continue
 
             code = status.get("exit_code")
+            if e.get("portless"):
+                # 无端口任务只读观察：进程结束（无论退出码）即退场，不自动重启
+                if code == 0:
+                    why = "退出码 0（正常结束）"
+                elif code is not None:
+                    why = f"退出码 {code}"
+                else:
+                    why = "进程已退出"
+                self._retire(job_id, f"无端口任务{why}，只观察不自动重启", report)
+                continue
             if code == 0:
                 self._retire(job_id, "退出码 0（正常结束），退场不复活", report)
                 continue
@@ -760,6 +998,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true", help="配合 --once：输出 JSON 报告")
     p.add_argument("--no-report", action="store_true",
                    help="不托管实时报告服务（默认会每轮确保 18987 在听）")
+    p.add_argument("--no-tasks", action="store_true",
+                   help="不接管无端口长任务（默认接管：会话内的脚本/剪辑进程）")
+    p.add_argument("--task-min-age", type=float, default=DEFAULT_TASK_MIN_AGE,
+                   help="无端口任务存活多久后才接管（秒，默认 20）")
     args = p.parse_args(argv)
 
     home = os.path.expanduser(args.home or HOME)
@@ -778,7 +1020,9 @@ def main(argv: list[str] | None = None) -> int:
                    max_restarts=args.max_restarts,
                    verify_timeout=args.verify_timeout,
                    backoff=args.backoff, log_cb=log,
-                   manage_report=not args.no_report)
+                   manage_report=not args.no_report,
+                   adopt_tasks=not args.no_tasks,
+                   task_min_age=args.task_min_age)
 
     if args.once:
         report = ap.step()

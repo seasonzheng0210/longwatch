@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- autopilot 新增无端口长任务看护（`wb-np-<pid>`）：会话 cwd 下的解释器脚本 / ffmpeg 剪辑进程存活 20s 无监听端口也纳入看护与报告（只读观察、不自动重启）；过滤平台 MCP/助手、stdin 内联脚本与有监听子孙的调度进程；新增 `--no-tasks` / `--task-min-age`；报告页新增「无端口」列与计数
 - 修复 autopilot 误接管 stdin 内联脚本解释器（`python -` / 裸解释器 / 仅 flag）：不接管、不重启、在管条目复核退场，重启前二次拦截；杜绝重启成空 REPL 后刷爆日志
 - README 新增「给 AI Agent 的接入指令」：agent 读到本节后按步骤写入本平台 MCP 连接器（WorkBuddy / Claude Code / Cursor / Cline / Zed / Codex 等）、重载验证，并给用户输出用法说明
 

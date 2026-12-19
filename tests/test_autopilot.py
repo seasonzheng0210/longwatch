@@ -609,5 +609,135 @@ class TestStdinInterpreterGuard(unittest.TestCase):
             shutil.rmtree(home, ignore_errors=True)
 
 
+class TestPortlessTaskDiscovery(unittest.TestCase):
+    """无端口剪辑/批处理任务：也能被会话看护发现，但只读观察不重启。"""
+
+    def setUp(self):
+        self.wb = r"C:\Users\x\.workbuddy"
+        self.sp = self.wb + r"\2026-12-19-14-52-41"
+        self.roots = {"WorkBuddy-app.exe"}
+
+    def _procs(self):
+        return {
+            100: {"pid": 100, "ppid": 4, "name": "WorkBuddy-app.exe", "exe": "",
+                  "cmdline": ["WorkBuddy-app.exe"], "cwd": "", "create_time": 1.0},
+            101: {"pid": 101, "ppid": 100, "name": "bash.exe", "exe": r"C:\Git\bin\bash.exe",
+                  "cmdline": ["bash", "-c", "python edit_cut.py"], "cwd": self.sp,
+                  "create_time": 2.0},
+            102: {"pid": 102, "ppid": 101, "name": "python.exe", "exe": r"C:\Python314\python.exe",
+                  "cmdline": [r"C:\Python314\python.exe", "edit_cut.py", "--all"],
+                  "cwd": self.sp, "create_time": 100.0},
+            103: {"pid": 103, "ppid": 101, "name": "python.exe", "exe": r"C:\Python314\python.exe",
+                  "cmdline": [r"C:\Python314\python.exe", "young.py"],  # 太新，未到 min_age
+                  "cwd": self.sp, "create_time": 195.0},
+            104: {"pid": 104, "ppid": 101, "name": "python.exe", "exe": r"C:\Python314\python.exe",
+                  "cmdline": [r"C:\Python314\python.exe", "-m", "xhs_rag.cli", "mcp"],
+                  "cwd": self.sp, "create_time": 50.0},
+            105: {"pid": 105, "ppid": 101, "name": "python.exe", "exe": r"C:\Python314\python.exe",
+                  "cmdline": [r"C:\Python314\python.exe", r"D:\videocut-studio\mcp_server.py"],
+                  "cwd": self.sp, "create_time": 50.0},
+            106: {"pid": 106, "ppid": 101, "name": "node.exe", "exe": r"C:\node\node.exe",
+                  "cmdline": [r"C:\node\node.exe", self.wb + r"\plugins\cache\x\mcp\start.mjs"],
+                  "cwd": self.sp, "create_time": 50.0},
+            107: {"pid": 107, "ppid": 101, "name": "ffmpeg.exe", "exe": r"C:\tools\ffmpeg.exe",
+                  "cmdline": [r"C:\tools\ffmpeg.exe", "-i", "in.mp4", "out.mp4"],
+                  "cwd": self.sp, "create_time": 50.0},
+            108: {"pid": 108, "ppid": 101, "name": "python.exe", "exe": r"C:\Python314\python.exe",
+                  "cmdline": [r"C:\Python314\python.exe", "supervisor.py"],
+                  "cwd": self.sp, "create_time": 50.0},
+            109: {"pid": 109, "ppid": 108, "name": "python.exe", "exe": r"C:\Python314\python.exe",
+                  "cmdline": [r"C:\Python314\python.exe", "server.py"],
+                  "cwd": self.sp, "create_time": 51.0},
+            110: {"pid": 110, "ppid": 101, "name": "python.exe", "exe": r"C:\Python314\python.exe",
+                  "cmdline": [r"C:\Python314\python.exe", "pipeline.py"],
+                  "cwd": self.sp, "create_time": 52.0},
+            111: {"pid": 111, "ppid": 110, "name": "ffmpeg.exe", "exe": r"C:\tools\ffmpeg.exe",
+                  "cmdline": [r"C:\tools\ffmpeg.exe", "-i", "a.mp4", "b.mp4"],
+                  "cwd": self.sp, "create_time": 53.0},
+            112: {"pid": 112, "ppid": 101, "name": "python.exe", "exe": r"C:\Python314\python.exe",
+                  "cmdline": [r"C:\Python314\python.exe", "-"],
+                  "cwd": self.sp, "create_time": 50.0},
+            300: {"pid": 300, "ppid": 4, "name": "python.exe", "exe": r"C:\Python314\python.exe",
+                  "cmdline": [r"C:\Python314\python.exe", r"D:\tools\mine.py"],
+                  "cwd": r"D:\tools", "create_time": 50.0},
+        }
+
+    def _discover(self, listening=None):
+        with mock.patch.object(autopilot, "_session_cwds", return_value=set()):
+            return autopilot.discover_portless_tasks(
+                procs=self._procs(), listening=listening or {109: {9999}},
+                roots=("WorkBuddy-app.exe",), wb_home=self.wb, min_age=20.0, now=200.0)
+
+    def test_discovers_script_and_media_tasks_only(self):
+        with mock.patch.object(autopilot, "_session_cwds", return_value=set()):
+            res = autopilot.discover_portless_tasks(
+                procs=self._procs(), listening={109: {9999}},
+                roots=("WorkBuddy-app.exe",), wb_home=self.wb, min_age=20.0, now=200.0)
+        pids = [t["pid"] for t in res]
+        # 102 剪辑脚本 / 107 直接跑的 ffmpeg / 110 流水线主进程
+        self.assertEqual(pids, [107, 110, 102])
+        # 被排除：103 太新、104/105/106 平台 MCP、108 有监听子孙、111 子步骤、112 stdin、300 非会话进程
+        for bad in (103, 104, 105, 106, 108, 109, 111, 112, 300):
+            self.assertNotIn(bad, pids)
+
+    def test_task_with_listening_descendant_is_left_to_port_guard(self):
+        with mock.patch.object(autopilot, "_session_cwds", return_value=set()):
+            res = autopilot.discover_portless_tasks(
+                procs=self._procs(), listening={109: {9999}, 107: {7777}},
+                roots=("WorkBuddy-app.exe",), wb_home=self.wb, min_age=20.0, now=200.0)
+        pids = [t["pid"] for t in res]
+        self.assertNotIn(107, pids)  # ffmpeg 自己监听了端口 → 归端口看护
+        self.assertNotIn(109, pids)
+        self.assertIn(110, pids)
+
+
+class TestPortlessAdoptAndRetire(_Base):
+    def _task(self):
+        return {"pid": 5001, "name": "python.exe", "exe": r"C:\Python314\python.exe",
+                "cmdline": [r"C:\Python314\python.exe", "edit_cut.py", "--all"],
+                "cwd": r"C:\Users\x\.workbuddy\2026-12-19-14-52-41", "create_time": 100.0}
+
+    def test_adopt_portless_then_retire_without_restart(self):
+        self.alive = {5001}
+        tasks = [self._task()]
+        restart_calls = []
+        ap = autopilot.AutoPilot(
+            home=self.home, discover_fn=lambda: [], task_discover_fn=lambda: list(tasks),
+            ports_managed_fn=lambda h: set(), sleep_fn=lambda s: None,
+            restart_fn=lambda e: restart_calls.append(e.get("job_id")) or 9999)
+        rep = ap.step(now=1000.0)
+        job_id = "wb-np-5001"
+        self.assertIn(job_id, ap.entries)
+        e = ap.entries[job_id]
+        self.assertTrue(e["portless"])
+        self.assertIsNone(e["port"])
+        self.assertEqual(rep["adopted"][-1]["job_id"], job_id)
+        job = ap.jobs[job_id]
+        self.assertNotIn("port", job.spec["probes"])  # 只有 pid 探针
+        self.assertFalse(job.spec["restartable"])
+        self.assertEqual(job.state, "healthy")
+
+        # 进程退出 → 退场，不重启
+        self.alive = set()
+        tasks.clear()
+        rep2 = ap.step(now=1010.0)
+        self.assertEqual(restart_calls, [])
+        self.assertEqual(rep2["restarted"], [])
+        self.assertIn(job_id, [r["job_id"] for r in rep2["retired"]])
+        self.assertNotIn(job_id, ap.entries)
+
+    def test_state_reloads_portless_entry(self):
+        os.makedirs(os.path.join(self.home, "auto"), exist_ok=True)
+        e = {"job_id": "wb-np-5001", "port": None, "portless": True, "pid": 5001,
+             "name": "python.exe", "exe": r"C:\Python314\python.exe",
+             "argv": [r"C:\Python314\python.exe", "edit_cut.py"],
+             "cwd": "", "adopted_at": 1.0, "restarts": 0}
+        with open(os.path.join(self.home, "auto", "state.json"), "w", encoding="utf-8") as f:
+            json.dump({"tracked": {"wb-np-5001": e}}, f)
+        ap = autopilot.AutoPilot(home=self.home, discover_fn=lambda: [],
+                                 ports_managed_fn=lambda h: set())
+        self.assertIn("wb-np-5001", ap.entries)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -605,6 +605,52 @@ def list_services(home: str = HOME, now: float | None = None,
             "rule": verdict.get("rule") or "",
             "reason": verdict.get("reason") or "",
         })
+
+    # 5) 无端口长任务（autopilot wb-np-*，pid 存活观察；已退出的不显示）
+    for jid, e in (tracked.items() if isinstance(tracked, dict) else ()):
+        if not isinstance(e, dict) or not e.get("portless"):
+            continue
+        pid = _int(e.get("pid"))
+        if not pid:
+            continue
+        proc = procs.get(pid)
+        alive = bool(proc)
+        if not alive:
+            try:
+                alive = vitals.pid_alive(pid)
+            except Exception:  # noqa: BLE001
+                alive = False
+        if not alive:
+            continue
+        st_doc = _load_status(home, jid)
+        verdict2 = (st_doc or {}).get("verdict") or {}
+        argv2 = list((proc or {}).get("cmdline") or e.get("argv") or [])
+        started2 = (proc or {}).get("create_time") or e.get("adopted_at")
+        name2 = (proc or {}).get("name") or e.get("name") or (
+            os.path.basename(str(argv2[0]).replace("\\", "/")) if argv2 else "")
+        cmdline2 = " ".join(str(x) for x in argv2)
+        if len(cmdline2) > 260:
+            cmdline2 = cmdline2[:260] + " …"
+        out.append({
+            "port": None,
+            "portless": True,
+            "pid": pid,
+            "job_id": jid,
+            "managed_by": "autopilot",
+            "name": name2,
+            "argv": argv2,
+            "cmdline": cmdline2,
+            "cwd": (proc or {}).get("cwd") or e.get("cwd") or "",
+            "health": None,
+            "listening": False,
+            "started_at": float(started2) if started2 else None,
+            "uptime_sec": (now - float(started2)) if started2 else None,
+            "adopted_at": e.get("adopted_at"),
+            "restarts": 0,
+            "state": (st_doc or {}).get("state") or "healthy",
+            "rule": verdict2.get("rule") or "service.alive_only",
+            "reason": verdict2.get("reason") or "无端口任务 pid 存活观察",
+        })
     return out
 
 
@@ -776,6 +822,7 @@ def collect(home: str = HOME, now: float | None = None,
         "current_session": public_session(cur, now) if cur else None,
         "summary": {
             "listening": sum(1 for s in services if s.get("listening")),
+            "portless": sum(1 for s in services if s.get("portless")),
             "managed": sum(1 for s in services if s.get("managed_by") not in ("untracked",)),
             "total": len(services),
             "sessions": len({s["session"]["id"] for s in services if s.get("session")}),
@@ -873,6 +920,11 @@ _JS = r"""
   }
   function stateBadge(s){
     var st=String(s.state||'').toLowerCase();
+    if(s.portless){
+      if(st==='healthy'||st==='running'||st==='ok') return '<span class="badge b-ok">'+esc(st)+'</span>';
+      if(st==='failed'||st==='stalled'||st==='degraded'||st==='error') return '<span class="badge b-err">'+esc(st)+'</span>';
+      return '<span class="badge b-blue">'+esc(st||'running')+'</span>';
+    }
     if(!s.listening) return '<span class="badge b-mute">未监听 / 离线</span>';
     if(st==='healthy'||st==='running'||st==='finished'||st==='ok') return '<span class="badge b-ok">'+esc(st)+'</span>';
     if(st==='failed'||st==='stalled'||st==='degraded'||st==='error') return '<span class="badge b-err">'+esc(st)+'</span>';
@@ -899,8 +951,9 @@ _JS = r"""
     if(s.rule) extra.push(esc(s.rule));
     if(extra.length) mg+='<div class="muted">'+extra.join(' · ')+'</div>';
     var up=(s.uptime_sec!=null)?('<td class="uptime" data-started="'+(s.started_at||'')+'">'+fmtDur(s.uptime_sec)+'</td>'):'<td class="uptime">—</td>';
+    var portCell=s.portless?'<span class="port" style="background:var(--purple-bg);color:var(--purple)">无端口</span>':'<span class="port">'+esc(s.port)+'</span>';
     return '<tr>'+
-      '<td><span class="port">'+esc(s.port)+'</span></td>'+
+      '<td>'+portCell+'</td>'+
       '<td><div class="title">'+esc(s.name||'?')+' <span class="mono muted">pid '+esc(s.pid||'—')+'</span></div>'+
         '<div class="muted mono trunc" style="max-width:260px" title="'+cmd+'">'+cmd+'</div></td>'+
       '<td>'+stateBadge(s)+'</td>'+ up +
@@ -911,7 +964,7 @@ _JS = r"""
   function render(d){
     var ss=d.services||[], sum=d.summary||{};
     document.getElementById('c-listen').textContent=sum.listening||0;
-    document.getElementById('c-listen-sub').textContent='共 '+(sum.total||0)+' 个端口在报告范围内';
+    document.getElementById('c-listen-sub').textContent='监听 '+(sum.listening||0)+' + 无端口任务 '+(sum.portless||0)+'，共 '+(sum.total||0)+' 项';
     document.getElementById('c-managed').textContent=sum.managed||0;
     document.getElementById('c-managed-sub').textContent='guard / autopilot / watch';
     document.getElementById('c-sessions').textContent=sum.sessions||0;
@@ -958,7 +1011,14 @@ _JS = r"""
 def _row_html(s: dict) -> str:
     """SSR 单行（与前端 rowHtml 结构一致）。"""
     st = (s.get("state") or "").lower()
-    if not s.get("listening"):
+    if s.get("portless"):
+        if st in ("healthy", "running", "ok"):
+            badge = f'<span class="badge b-ok">{_e(st)}</span>'
+        elif st in ("failed", "stalled", "degraded", "error"):
+            badge = f'<span class="badge b-err">{_e(st)}</span>'
+        else:
+            badge = f'<span class="badge b-blue">{_e(st or "running")}</span>'
+    elif not s.get("listening"):
         badge = '<span class="badge b-mute">未监听 / 离线</span>'
     elif st in ("healthy", "running", "finished", "ok"):
         badge = f'<span class="badge b-ok">{_e(st)}</span>'
@@ -1007,8 +1067,11 @@ def _row_html(s: dict) -> str:
     else:
         up = '<td class="uptime">—</td>'
 
+    port_cell = (
+        '<span class="port" style="background:var(--purple-bg);color:var(--purple)">无端口</span>'
+        if s.get("portless") else f'<span class="port">{_e(s.get("port"))}</span>')
     return (
-        f'<tr><td><span class="port">{_e(s.get("port"))}</span></td>'
+        f'<tr><td>{port_cell}</td>'
         f'<td><div class="title">{_e(s.get("name") or "?")} '
         f'<span class="mono muted">pid {_e(s.get("pid") or "—")}</span></div>'
         f'<div class="muted mono trunc" style="max-width:260px" title="{cmd}">{cmd}</div></td>'
@@ -1058,7 +1121,7 @@ def render_html(data: dict) -> str:
 
   <section class="cards">
     <div class="card"><div class="k">监听端口</div><div class="v" id="c-listen">{_e(summary.get("listening", 0))}</div>
-      <div class="sub2" id="c-listen-sub">共 {_e(summary.get("total", 0))} 个端口在报告范围内</div></div>
+      <div class="sub2" id="c-listen-sub">监听 {_e(summary.get("listening", 0))} + 无端口任务 {_e(summary.get("portless", 0))}，共 {_e(summary.get("total", 0))} 项</div></div>
     <div class="card"><div class="k">受看护服务</div><div class="v" id="c-managed">{_e(summary.get("managed", 0))}</div>
       <div class="sub2" id="c-managed-sub">guard / autopilot / watch</div></div>
     <div class="card"><div class="k">关联会话</div><div class="v" id="c-sessions">{_e(summary.get("sessions", 0))}</div>

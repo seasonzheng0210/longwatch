@@ -241,10 +241,14 @@ def parse_prompt_meta(prompt: str) -> dict:
 
 _INTERVENE_SYSTEM = (
     "你是后台长任务看护器 longwatch 的干预决策助手。看护器检测到任务异常，"
-    "把现场交给你决定如何干预。注意：state=stalled 表示看护器已确认任务"
-    "连续超过 stall_sec 秒没有任何活性信号（进程还活着，但输出/日志/CPU 全静止），"
-    "不是刚开始观察；restart 是看护器允许执行的动作（重启进程并验证），"
-    "wait 只意味着再观望，次数有限。只输出一个 JSON 对象（不要 markdown 代码块、不要多余解释），字段：\n"
+    "把现场交给你决定如何干预。注意两种触发语义："
+    "① state=stalled 表示看护器已确认任务连续超过 stall_sec 秒没有任何活性信号"
+    "（进程还活着，但输出/日志/CPU 全静止），不是刚开始观察；"
+    "② state=timeout 表示任务已经运行超过 [THRESHOLDS] 里的 timeout_sec（[ELAPSED] 给出已运行秒数）"
+    "仍未退出——任务可能仍在正常输出，只是超出了时长预算；此时 wait 会把时长预算再延长一个"
+    " timeout_sec 窗口继续观察，restart 会重启并重新计时，abort 停止看护转人工。"
+    "restart 是看护器允许执行的动作（重启进程并验证）；wait 只意味着再观望，次数有限。"
+    "只输出一个 JSON 对象（不要 markdown 代码块、不要多余解释），字段：\n"
     '  "diagnosis": 一句话诊断（中文）\n'
     '  "confidence": 0~1 的数字\n'
     '  "evidence": 数组，每项必须是 [STDOUT_TAIL] 里原样出现的一行文本（没有就给 []）\n'
@@ -258,7 +262,8 @@ def build_intervention_prompt(job_id: str, kind: str, state: str, rule: str,
                               probe: dict, thresholds: dict,
                               restarts_done: int, max_restarts: int,
                               allowed_actions, spec_summary: str,
-                              stdout_tail: list[str]) -> str:
+                              stdout_tail: list[str],
+                              elapsed_sec: float | None = None) -> str:
     """把任务现场压成一小段给 LLM 的干预指令（~1KB 量级）。"""
     import json
     acts = ", ".join(list(allowed_actions) + ["wait", "abort"])
@@ -266,6 +271,10 @@ def build_intervention_prompt(job_id: str, kind: str, state: str, rule: str,
         f"[JOB] id={job_id} kind={kind} state={state} rule={rule}",
         f"[PROBE] {json.dumps(probe, ensure_ascii=False)[:400]}",
         f"[THRESHOLDS] {json.dumps(thresholds, ensure_ascii=False)}",
+    ]
+    if elapsed_sec is not None:
+        lines.append(f"[ELAPSED] {float(elapsed_sec):.1f}s")
+    lines += [
         f"[RESTARTS] {restarts_done}/{max_restarts}",
         f"[CMD] {spec_summary[:300]}",
         f"[ALLOWED_ACTIONS] {acts}",
@@ -336,7 +345,7 @@ def parse_decision(raw: str, allowed_actions, stdout_tail: list[str] | None = No
 def intervene(job_id: str, kind: str, state: str, rule: str, probe: dict,
               thresholds: dict, restarts_done: int, max_restarts: int,
               allowed_actions, spec_summary: str, stdout_tail: list[str],
-              provider=None) -> dict:
+              provider=None, elapsed_sec: float | None = None) -> dict:
     """把干预指令发给 LLM 并取回决策。
 
     provider 可为已注册名字，也可直接传 callable(messages)->str。
@@ -344,7 +353,8 @@ def intervene(job_id: str, kind: str, state: str, rule: str, probe: dict,
     """
     prompt = build_intervention_prompt(
         job_id, kind, state, rule, probe, thresholds,
-        restarts_done, max_restarts, allowed_actions, spec_summary, stdout_tail)
+        restarts_done, max_restarts, allowed_actions, spec_summary, stdout_tail,
+        elapsed_sec=elapsed_sec)
 
     call_fn = None
     name = None

@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- 新增**总时长超时**判定与干预（`watch --timeout-sec N`）：任务运行超过 N 秒仍未退出 → `triage` 判 `state=timeout, rule=watch.timeout`（`batch.timeout`；优先于 `stalled`，已退出不判超时）→ 走同一套 LLM 干预（`--llm-url` / `--llm-inbox`）。指令新增 `[ELAPSED]` 与 `[THRESHOLDS].timeout_sec`，系统提示补充 timeout 语义；超时场景 `wait` = 把时长预算再延长一个等长 `timeout_sec` 窗口（最多 `--llm-max-waits` 次，回写 `spec.json`），`restart` = 重启并重新计时且清空本 episode 的 LLM 升级标记，`abort` = 转人工
 - `watch` 新增会话内 LLM 干预信箱（`--llm-inbox`）：规则判 `stalled`/`failed` 时把现场指令写入 `~/.longwatch/inbox/<req_id>.req.json` 并阻塞等答复（`--llm-timeout`），由**当前会话里的云端 LLM（agent）**读请求、写决策（新 CLI `inbox wait|list|show|reply`），看护器沿用 `parse_decision` 核验（动作白名单 + evidence 须在 stdout 尾部原样匹配）后执行 restart/wait/abort；超时无答复降级回落规则策略；事件流 `llm.intervene` 记 `provider=inbox`，prompt/response 落 `jobs/<id>/llm/`
 - 修复 `watchdog` 在任务 `finished`（exit 0）后不退出、每轮空转刷状态的问题：检测到 `finished` 即记录并停止看护
 - autopilot 排除用户自跑的下载器（aria2c / aria2 的 python launcher / qBittorrent / Transmission）：进程名、exe、argv0 或命令行标记命中即不接管、在管条目复核退场

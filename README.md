@@ -211,7 +211,7 @@ longwatch prune
 
 ## 让 LLM 参与干预（`--llm-url`）
 
-规则判 `stalled` / `failed` 时，除了自动重启，还可以把任务现场压成一条「指令」发给任意 OpenAI 兼容端点（本地 llama-server / vLLM / 云端都行），由 LLM 返回 JSON 决策：
+规则判 `stalled` / `failed` / `timeout` 时，除了自动重启，还可以把任务现场压成一条「指令」发给任意 OpenAI 兼容端点（本地 llama-server / vLLM / 云端都行），由 LLM 返回 JSON 决策：
 
 ```bash
 longwatch watch --kind=watch --stall=12 \
@@ -223,6 +223,19 @@ longwatch watch --kind=watch --stall=12 \
 - **输出约束**：`action` 必须 ∈ 白名单 ∪ {`wait`, `abort`}；`evidence` 非空时必须能在 stdout 尾部原样匹配。任一不满足 → **降级**，回落规则策略。
 - **语义**：`wait` 继续观察，最多容忍 `--llm-max-waits`（默认 2）轮后按平台默认策略兜底；`abort` 停止看护转人工。
 - **平台边界**：重试上限与退避仍由 `--max-restarts` / `--backoff` 决定，不由 LLM 决定；动作后必须过验证才算成功。
+
+### 总时长超时（`--timeout-sec`）
+
+`stalled` 管的是「没输出」，`--timeout-sec` 管的是「跑太久」：任务从启动起运行超过该秒数仍未退出，即判 `state=timeout, rule=watch.timeout`（`batch` 为 `batch.timeout`），优先级高于 `stalled`；已正常/异常退出则不判超时。
+
+```bash
+longwatch watch --kind=watch --timeout-sec=20 --stall=600 \
+  --llm-inbox --llm-timeout=600 -- python task.py
+```
+
+- **指令**：现场里额外带 `[ELAPSED] 20.8s` 与 `[THRESHOLDS].timeout_sec`，LLM 可据「还剩多少」判断。
+- **动作语义**：`wait` = 把时长预算再延长一个等长 `timeout_sec` 窗口（每个 job 最多 `--llm-max-waits` 次，回写 `spec.json`），`restart` = 重启并**重新计时**，`abort` = 停止看护转人工；不配 `--llm-url/--llm-inbox` 时超时按普通 `needs_attention` 走自动 `restart` 兜底。
+- **不启用**：不传 `--timeout-sec`（默认 0）即保持原行为——只按 `stalled`/`failed` 判。
 
 ### 会话内云端 LLM 干预（`--llm-inbox`，人直接看得见）
 
@@ -340,7 +353,7 @@ longwatch/
 python -m unittest discover -s tests
 ```
 
-186 tests（185 passed + 1 skipped，POSIX 专属用例在 Windows 跳过），覆盖探针 / 分诊 / 动作闭环、MCP 协议、watchdog 自动复活、daemon 降级、`--expect-artifact` 端到端、discover 进程树发现、autopilot（判定 / 第三方排除 / 接管 / 重启验证 / 退场归档 / 多端口去重 / 在管复核）、实时报告（摘要提取 / 会话归属 / HTML 转义 / HTTP 路由）、LLM 干预（指令构造 / 决策解析与证据核验 / restart·wait·降级三分支 / 会话信箱端到端）与安装器。
+197 tests（196 passed + 1 skipped，POSIX 专属用例在 Windows 跳过），覆盖探针 / 分诊 / 动作闭环、MCP 协议、watchdog 自动复活、daemon 降级、`--expect-artifact` 端到端、discover 进程树发现、autopilot（判定 / 第三方排除 / 接管 / 重启验证 / 退场归档 / 多端口去重 / 在管复核）、实时报告（摘要提取 / 会话归属 / HTML 转义 / HTTP 路由）、LLM 干预（指令构造 / 决策解析与证据核验 / restart·wait·降级三分支 / 会话信箱端到端）、总时长超时（triage 判定 / prompt ELAPSED / wait 延长预算 / restart 重置计时 / CLI 参数）与安装器。
 
 ## 与现有方案的区别
 

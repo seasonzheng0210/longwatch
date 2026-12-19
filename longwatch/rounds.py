@@ -219,7 +219,7 @@ def start(spec: dict, home: str, poll_sec: float = 2.0,
             job.exit_code = code if code is not None else 1
 
     # 确定终态：到达后即可返回（healthy 对 service/watch 是成功终态）
-    _terminal = ("finished", "failed", "stalled", "degraded", "healthy")
+    _terminal = ("finished", "failed", "stalled", "degraded", "healthy", "timeout")
 
     while True:
         status = job.tick()
@@ -272,6 +272,7 @@ def watchdog(spec: dict, home: str, poll_sec: float = 5.0,
     restarts = 0
     ticks = 0
     llm_waits = 0
+    timeout_waits = 0   # 超时场景下 LLM 回 wait（延长预算）的累计次数（跨 episode 不重置）
     escalated_rule = None   # 本轮异常 episode 是否已把指令发给过 LLM（恢复后清零）
     llm_episode_action = None  # 本轮 episode LLM 给出的动作（wait/abort/restart/...）
     # 自动发现的 job 无原始 argv，标 restartable=False —— 不尝试重启（必失败）
@@ -321,12 +322,35 @@ def watchdog(spec: dict, home: str, poll_sec: float = 5.0,
             if llm_episode_action == "abort":
                 _log(log_cb, "[watchdog] LLM 判定转人工（abort），停止看护")
                 break
-            if llm_episode_action == "wait" and llm_waits < llm_max_waits:
-                llm_waits += 1
-                if max_ticks is not None and ticks >= max_ticks:
-                    break
-                time.sleep(poll_sec)
-                continue
+            if llm_episode_action == "wait":
+                if rule.endswith(".timeout"):
+                    # 超时场景的 wait = 把时长预算再延长一个等长窗口，给任务跑完的机会；
+                    # 延长次数有上限（timeout_waits ≤ llm_max_waits），用尽后落回 restart 兜底。
+                    if timeout_waits < llm_max_waits:
+                        timeout_waits += 1
+                        llm_waits += 1
+                        td = spec.setdefault("thresholds", {})
+                        cur = float(td.get("timeout_sec") or 0)
+                        elapsed_sec = float(status.get("elapsed_ms") or 0) / 1000.0
+                        td["timeout_sec"] = round(elapsed_sec + cur, 1)
+                        try:
+                            _atomic_write(job.spec_path, json.dumps(
+                                spec, ensure_ascii=False, indent=2))
+                        except OSError:
+                            pass
+                        escalated_rule = None   # 延长后若再次超时，仍可再询问 LLM
+                        _log(log_cb, f"[watchdog] LLM 判定 wait：超时预算延长至 "
+                                     f"{td['timeout_sec']:.0f}s（已运行 {elapsed_sec:.0f}s），继续观察")
+                        if max_ticks is not None and ticks >= max_ticks:
+                            break
+                        time.sleep(poll_sec)
+                        continue
+                elif llm_waits < llm_max_waits:
+                    llm_waits += 1
+                    if max_ticks is not None and ticks >= max_ticks:
+                        break
+                    time.sleep(poll_sec)
+                    continue
 
         if needs and restartable and restarts < max_restarts:
             restarts += 1
@@ -342,6 +366,12 @@ def watchdog(spec: dict, home: str, poll_sec: float = 5.0,
                 spec.setdefault("probes", {})["pid"] = new_pid
                 job.spec = spec
                 job.exit_code = None
+                # 重启后重新计时：总时长预算针对的是"本次尝试"，不把前一次跑的秒数算进来；
+                # 同时清空本 episode 的 LLM 升级标记，新一次尝试若再超时会再次询问 LLM。
+                job.started_at = time.time()
+                escalated_rule = None
+                llm_episode_action = None
+                llm_waits = 0
                 _log(log_cb, f"[watchdog] 已重启 pid={new_pid}，等待验证 ...")
                 # 给新进程一个 grace 窗口再验证
                 _verify_restart(spec, log_cb)
@@ -391,6 +421,7 @@ def _escalate_to_llm(job: Job, status: dict, spec: dict, restarts_done: int,
         spec_summary=" ".join(spec.get("argv") or []),
         stdout_tail=_read_stdout_tail(spec),
         provider=provider,
+        elapsed_sec=float(status.get("elapsed_ms") or 0) / 1000.0,
     )
     try:
         d = os.path.join(job.dir, "llm")

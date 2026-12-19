@@ -47,13 +47,15 @@ def judge(kind: str, probe: dict, exit_code: int | None,
     """
     stall_sec = thresholds.get("stall_sec", 900)
     grace_sec = thresholds.get("startup_grace_sec", 30)
+    # 总时长超时阈值（秒）：任务运行超过该时长仍未退出即判 timeout；None/0 = 不限
+    timeout_sec = thresholds.get("timeout_sec")
 
     if kind == "service":
         return _judge_service(probe, exit_code, grace_sec)
     if kind == "batch":
-        return _judge_batch(probe, exit_code, stall_sec)
+        return _judge_batch(probe, exit_code, stall_sec, elapsed_sec, timeout_sec)
     if kind == "watch":
-        return _judge_watch(probe, exit_code, stall_sec)
+        return _judge_watch(probe, exit_code, stall_sec, elapsed_sec, timeout_sec)
     return _verdict("unknown", "triage.unknown_kind",
                     f"unknown kind {kind!r}", 0.0, needs_attention=True)
 
@@ -155,7 +157,19 @@ def _judge_service(probe: dict, exit_code: int | None, grace_sec: float) -> dict
     )
 
 
-def _judge_batch(probe: dict, exit_code: int | None, stall_sec: float) -> dict:
+def _timeout_verdict(kind: str, elapsed_sec: float, timeout_sec: float) -> dict:
+    """总时长超时判定：运行 elapsed_sec 已超过 timeout_sec 但任务仍未退出。"""
+    return _verdict(
+        "timeout", f"{kind}.timeout",
+        f"running {elapsed_sec:.0f}s exceeds timeout_sec {timeout_sec:.0f}s without exiting",
+        0.95, needs_attention=True,
+        extra={"elapsed_sec": round(float(elapsed_sec), 1),
+               "timeout_sec": timeout_sec},
+    )
+
+
+def _judge_batch(probe: dict, exit_code: int | None, stall_sec: float,
+                 elapsed_sec: float = 0.0, timeout_sec: float | None = None) -> dict:
     # 已退出
     if exit_code is not None:
         if exit_code == 0:
@@ -176,6 +190,10 @@ def _judge_batch(probe: dict, exit_code: int | None, stall_sec: float) -> dict:
             f"exit code {exit_code}", 1.0, needs_attention=True,
         )
 
+    # 未退出且超过总时长预算 → timeout（优先于 stalled：跑太久本身就是问题）
+    if timeout_sec and timeout_sec > 0 and elapsed_sec > timeout_sec:
+        return _timeout_verdict("batch", elapsed_sec, timeout_sec)
+
     # 未退出，判 stall（多信号 OR：全静止才算卡住）
     if _all_stalled(probe, stall_sec):
         return _verdict(
@@ -186,12 +204,17 @@ def _judge_batch(probe: dict, exit_code: int | None, stall_sec: float) -> dict:
     return _verdict("running", "batch.running", "in progress", 1.0)
 
 
-def _judge_watch(probe: dict, exit_code: int | None, stall_sec: float) -> dict:
+def _judge_watch(probe: dict, exit_code: int | None, stall_sec: float,
+                 elapsed_sec: float = 0.0, timeout_sec: float | None = None) -> dict:
     if exit_code is not None:
         if exit_code == 0:
             return _verdict("finished", "watch.ok", "exit 0", 1.0)
         return _verdict("failed", "watch.exit_nonzero",
                         f"exit code {exit_code}", 1.0, needs_attention=True)
+
+    # 总时长超时：超过 timeout_sec 仍未退出 → timeout（优先于心跳/卡住判定）
+    if timeout_sec and timeout_sec > 0 and elapsed_sec > timeout_sec:
+        return _timeout_verdict("watch", elapsed_sec, timeout_sec)
 
     # 心跳缺失优先
     hb = probe.get("heartbeat_age_sec")

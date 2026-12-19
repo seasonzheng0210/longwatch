@@ -89,6 +89,9 @@ def _spec_from_args(args) -> dict:
             "startup_grace_sec": args.grace,
         },
     }
+    if getattr(args, "timeout_sec", 0):
+        # 总时长超时阈值：运行超过该秒数仍未退出 → triage 判 timeout → 触发 LLM 干预
+        spec["thresholds"]["timeout_sec"] = args.timeout_sec
     if getattr(args, "expect_artifact", None):
         # --expect-artifact 语义 = 至少 1 个产物；exit 0 但产物缺失则判 artifact_missing
         spec["expect_artifact_count"] = 1
@@ -288,7 +291,7 @@ def cmd_watch(args) -> int:
               f"state={status['state']} rule={v['rule']} "
               f"confidence={v['confidence']}", flush=True)
 
-    # LLM 干预端点（--llm-url）：stalled/failed 时把现场作为指令发给 LLM
+    # LLM 干预端点（--llm-url）：stalled/failed/timeout 时把现场作为指令发给 LLM
     llm_provider = None
     if getattr(args, "llm_url", None):
         from . import llm as llm_mod
@@ -634,8 +637,11 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--llm-timeout", type=float, default=120.0,
                    help="请求 LLM 的超时秒数（本地大模型首 token 可能较慢）")
     w.add_argument("--llm-max-tokens", type=int, default=600)
+    w.add_argument("--timeout-sec", type=float, default=0.0,
+                   help="任务总时长上限（秒）：运行超过该时长仍未退出即判 timeout，"
+                        "走 LLM 干预（wait=延长一个等长窗口 / restart=重启并重新计时 / abort）；0=不限")
     w.add_argument("--llm-max-waits", type=int, default=2,
-                   help="LLM 连续回 wait 的容忍次数，超过后按规则默认策略兜底")
+                   help="LLM 连续回 wait 的容忍次数（超时场景也限制 wait 延长预算的次数），超过后按规则默认策略兜底")
     w.add_argument("--llm-inbox", action="store_true",
                    help="会话内云端 LLM 干预：把现场落成信箱请求（~/.longwatch/inbox），"
                         "等会话里的 agent 用 `longwatch inbox reply` 写回决策")

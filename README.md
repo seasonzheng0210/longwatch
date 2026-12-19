@@ -4,7 +4,7 @@
 
 纯 Python 标准库实现，零第三方依赖（`psutil` 为可选增强），Windows / Linux / macOS 通用。通过 **MCP** 暴露给任意 agent，另附**零配置的端口自动发现看护**与**实时 HTML 报告页**。
 
-![tests](https://img.shields.io/badge/tests-162%20passed%20%2B%201%20skipped-brightgreen) ![python](https://img.shields.io/badge/python-3.10%2B-blue) ![license](https://img.shields.io/badge/license-MIT-green)
+![tests](https://img.shields.io/badge/tests-178%20passed%20%2B%201%20skipped-brightgreen) ![python](https://img.shields.io/badge/python-3.10%2B-blue) ![license](https://img.shields.io/badge/license-MIT-green)
 
 ---
 
@@ -208,6 +208,21 @@ longwatch discover [--root cursor] [--attach]
 longwatch prune
 ```
 
+## 让 LLM 参与干预（`--llm-url`）
+
+规则判 `stalled` / `failed` 时，除了自动重启，还可以把任务现场压成一条「指令」发给任意 OpenAI 兼容端点（本地 llama-server / vLLM / 云端都行），由 LLM 返回 JSON 决策：
+
+```bash
+longwatch watch --kind=watch --stall=12 \
+  --llm-url=http://127.0.0.1:8080/v1 --llm-timeout=120 --llm-max-waits=2 \
+  -- python train.py
+```
+
+- **指令内容**：job 元信息 + 探针快照 + 阈值 + 重启额度 + 命令 + 白名单 + stdout 尾部 12 行（~1KB）。`prompt` / `response` 原文落盘在 `~/.longwatch/jobs/<id>/llm/`，事件流写 `type=llm.intervene, by=llm`。
+- **输出约束**：`action` 必须 ∈ 白名单 ∪ {`wait`, `abort`}；`evidence` 非空时必须能在 stdout 尾部原样匹配。任一不满足 → **降级**，回落规则策略。
+- **语义**：`wait` 继续观察，最多容忍 `--llm-max-waits`（默认 2）轮后按平台默认策略兜底；`abort` 停止看护转人工。
+- **平台边界**：重试上限与退避仍由 `--max-restarts` / `--backoff` 决定，不由 LLM 决定；动作后必须过验证才算成功。
+
 ## 自动看护：零配置、不写死端口
 
 `longwatch.autopilot` 每 5 秒扫描本机 TCP LISTENING 端口并自动接管**属于任务的服务**：
@@ -294,7 +309,7 @@ longwatch/
 ├── docs/
 │   ├── DESIGN.md      # 完整设计方案（数据模型 / 规则表 / 踩坑记录）
 │   └── MCP_SETUP.md   # MCP 配置、工具参数、权限分级
-└── tests/             # 163 个 unittest 用例
+└── tests/             # 179 个 unittest 用例
 ```
 
 ## 测试
@@ -303,7 +318,7 @@ longwatch/
 python -m unittest discover -s tests
 ```
 
-167 tests（166 passed + 1 skipped，POSIX 专属用例在 Windows 跳过），覆盖探针 / 分诊 / 动作闭环、MCP 协议、watchdog 自动复活、daemon 降级、`--expect-artifact` 端到端、discover 进程树发现、autopilot（判定 / 第三方排除 / 接管 / 重启验证 / 退场归档 / 多端口去重 / 在管复核）、实时报告（摘要提取 / 会话归属 / HTML 转义 / HTTP 路由）与安装器。
+179 tests（178 passed + 1 skipped，POSIX 专属用例在 Windows 跳过），覆盖探针 / 分诊 / 动作闭环、MCP 协议、watchdog 自动复活、daemon 降级、`--expect-artifact` 端到端、discover 进程树发现、autopilot（判定 / 第三方排除 / 接管 / 重启验证 / 退场归档 / 多端口去重 / 在管复核）、实时报告（摘要提取 / 会话归属 / HTML 转义 / HTTP 路由）、LLM 干预（指令构造 / 决策解析与证据核验 / restart·wait·降级三分支）与安装器。
 
 ## 与现有方案的区别
 

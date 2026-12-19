@@ -240,7 +240,8 @@ def start(spec: dict, home: str, poll_sec: float = 2.0,
 def watchdog(spec: dict, home: str, poll_sec: float = 5.0,
              max_restarts: int = 3, backoff_sec: float = 10.0,
              allowed_actions: tuple[str, ...] = ("restart",),
-             log_cb=None, tick_cb=None, max_ticks: int | None = None) -> Job:
+             log_cb=None, tick_cb=None, max_ticks: int | None = None,
+             llm_provider=None, llm_max_waits: int = 2) -> Job:
     """常驻看护 + 自动复活（吸收 watchdog.py 的能力）。
 
     与 start 的区别：start 到终态即返回（只观察），watchdog 在服务判
@@ -270,6 +271,9 @@ def watchdog(spec: dict, home: str, poll_sec: float = 5.0,
 
     restarts = 0
     ticks = 0
+    llm_waits = 0
+    escalated_rule = None   # 本轮异常 episode 是否已把指令发给过 LLM（恢复后清零）
+    llm_episode_action = None  # 本轮 episode LLM 给出的动作（wait/abort/restart/...）
     # 自动发现的 job 无原始 argv，标 restartable=False —— 不尝试重启（必失败）
     restartable = spec.get("restartable", True)
     while True:
@@ -280,6 +284,45 @@ def watchdog(spec: dict, home: str, poll_sec: float = 5.0,
 
         # 需要关注且可自动处理（failed/degraded，且还有重启额度）
         needs = status.get("needs_attention", False)
+        rule = (status.get("verdict") or {}).get("rule", "")
+
+        if not needs:
+            # 健康了：若刚经历重启，重置计数（长期稳定后允许再次自动恢复）
+            if restarts and status["state"] == "healthy":
+                _log(log_cb, f"[watchdog] 恢复 healthy（累计重启 {restarts} 次）")
+                restarts = 0
+            escalated_rule = None
+            llm_episode_action = None
+            llm_waits = 0
+
+        # ---- LLM 干预：把任务现场作为「指令」发给 LLM，由它给出 action ----
+        if needs and llm_provider is not None and escalated_rule != rule:
+            escalated_rule = rule
+            esc = _escalate_to_llm(job, status, spec, restarts, max_restarts,
+                                   allowed_actions, llm_provider)
+            decision = esc.get("decision") or {}
+            llm_episode_action = decision.get("action")
+            if esc.get("error"):
+                _log(log_cb, f"[watchdog] 指令发往 LLM 失败：{esc['error']}，回落规则策略")
+            elif decision.get("degraded"):
+                _log(log_cb, f"[watchdog] LLM 决策降级（{decision.get('reason')}），回落规则策略")
+            else:
+                _log(log_cb, f"[watchdog] LLM 干预决策: action={llm_episode_action} "
+                             f"confidence={decision.get('confidence')} "
+                             f"diagnosis={decision.get('diagnosis')!r}")
+            _record_llm_event(job, status, esc)
+
+        if needs and llm_provider is not None:
+            if llm_episode_action == "abort":
+                _log(log_cb, "[watchdog] LLM 判定转人工（abort），停止看护")
+                break
+            if llm_episode_action == "wait" and llm_waits < llm_max_waits:
+                llm_waits += 1
+                if max_ticks is not None and ticks >= max_ticks:
+                    break
+                time.sleep(poll_sec)
+                continue
+
         if needs and restartable and restarts < max_restarts:
             restarts += 1
             action = _pick_restart_action(spec, status, allowed_actions)
@@ -305,18 +348,87 @@ def watchdog(spec: dict, home: str, poll_sec: float = 5.0,
             time.sleep(backoff_sec)
             continue
 
-        if not needs:
-            # 健康了：若刚经历重启，重置计数（长期稳定后允许再次自动恢复）
-            if restarts and status["state"] == "healthy":
-                _log(log_cb, f"[watchdog] 恢复 healthy（累计重启 {restarts} 次）")
-                restarts = 0
-
         if max_ticks is not None and ticks >= max_ticks:
             break
 
         time.sleep(poll_sec)
 
     return job
+
+
+# --------------------------------------------------------------------------- #
+# LLM 干预（看护器 → 指令 → LLM → 动作）
+# --------------------------------------------------------------------------- #
+
+def _read_stdout_tail(spec: dict, n: int = 12) -> list[str]:
+    """读被看护进程 stdout 的最后 n 行（供 LLM 作为证据引用）。"""
+    path = (spec.get("probes") or {}).get("stdout")
+    if not path or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            return [ln.rstrip("\r\n") for ln in f.readlines()[-n:]]
+    except OSError:
+        return []
+
+
+def _escalate_to_llm(job: Job, status: dict, spec: dict, restarts_done: int,
+                     max_restarts: int, allowed_actions, provider) -> dict:
+    """把任务现场压成指令发给 LLM，并把 prompt/response 落盘到 job 目录 ./llm/。"""
+    from . import llm as llm_mod
+    verdict = status.get("verdict") or {}
+    res = llm_mod.intervene(
+        job_id=job.job_id, kind=job.kind, state=status.get("state", ""),
+        rule=verdict.get("rule", ""), probe=status.get("probes", {}),
+        thresholds=spec.get("thresholds", {}),
+        restarts_done=restarts_done, max_restarts=max_restarts,
+        allowed_actions=tuple(allowed_actions),
+        spec_summary=" ".join(spec.get("argv") or []),
+        stdout_tail=_read_stdout_tail(spec),
+        provider=provider,
+    )
+    try:
+        d = os.path.join(job.dir, "llm")
+        os.makedirs(d, exist_ok=True)
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        with open(os.path.join(d, f"{ts}-prompt.txt"), "w", encoding="utf-8") as f:
+            f.write("[SYSTEM]\n" + llm_mod._INTERVENE_SYSTEM + "\n\n[USER]\n"
+                    + res.get("prompt", ""))
+        with open(os.path.join(d, f"{ts}-response.txt"), "w", encoding="utf-8") as f:
+            f.write(res.get("raw", ""))
+        res["saved_ts"] = ts
+    except OSError:
+        pass
+    return res
+
+
+def _record_llm_event(job: Job, status: dict, esc: dict) -> None:
+    """把 LLM 干预决策写入 events.jsonl（沿用 seq 递增，供报告/审计读取）。"""
+    decision = esc.get("decision") or {}
+    job.seq += 1
+    try:
+        _append_event(job.events_path, {
+            "ts": _ts_ms(),
+            "seq": job.seq,
+            "type": "llm.intervene",
+            "from": status.get("state", ""),
+            "to": status.get("state", ""),
+            "by": "llm",
+            "rule": (status.get("verdict") or {}).get("rule", ""),
+            "llm": {
+                "provider": esc.get("provider"),
+                "action": decision.get("action"),
+                "confidence": decision.get("confidence"),
+                "diagnosis": decision.get("diagnosis"),
+                "reason": decision.get("reason"),
+                "evidence": decision.get("evidence"),
+                "degraded": bool(decision.get("degraded")),
+                "raw": (esc.get("raw") or "")[:2000],
+                "saved_ts": esc.get("saved_ts"),
+            },
+        })
+    except OSError:
+        pass
 
 
 def _log(log_cb, msg: str) -> None:

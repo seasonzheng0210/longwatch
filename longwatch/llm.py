@@ -138,3 +138,189 @@ def _degrade(reason: str) -> dict:
         "degraded": True,
         "note": f"degraded to unknown: {reason}",
     }
+
+
+# --------------------------------------------------------------------------- #
+# HTTP provider（OpenAI 兼容 /v1/chat/completions，仅标准库、绕开系统代理）
+# --------------------------------------------------------------------------- #
+
+def make_http_provider(base_url: str, *, model: str | None = None,
+                       api_key: str | None = None, timeout: float = 120.0,
+                       max_tokens: int = 600, temperature: float = 0.1):
+    """返回 provider 可调用 fn(messages) -> str。
+
+    base_url 可传 http://127.0.0.1:8080 或 .../v1，自动补全为
+    /v1/chat/completions。本地回环显式绕开系统代理（企业代理会拦 127.0.0.1）。
+    """
+    url = str(base_url).rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url = url + ("/chat/completions" if url.endswith("/v1")
+                     else "/v1/chat/completions")
+
+    def call(messages: list[dict]) -> str:
+        import json
+        import urllib.request
+        body = {
+            "messages": messages,
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+            "stream": False,
+        }
+        if model:
+            body["model"] = model
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = urllib.request.Request(
+            url, data=json.dumps(body).encode("utf-8"),
+            headers=headers, method="POST")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=float(timeout)) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        choices = data.get("choices") or []
+        if not choices:
+            raise ValueError("llm response has no choices")
+        content = (choices[0].get("message") or {}).get("content")
+        if isinstance(content, list):  # 部分实现按 content parts 返回
+            content = "".join(p.get("text", "") for p in content
+                              if isinstance(p, dict))
+        return content or ""
+
+    return call
+
+
+# --------------------------------------------------------------------------- #
+# 干预决策：看护器 stalled/failed 时把现场压成「指令」交给 LLM，由它选动作
+# --------------------------------------------------------------------------- #
+
+_INTERVENE_SYSTEM = (
+    "你是后台长任务看护器 longwatch 的干预决策助手。看护器检测到任务异常，"
+    "把现场交给你决定如何干预。注意：state=stalled 表示看护器已确认任务"
+    "连续超过 stall_sec 秒没有任何活性信号（进程还活着，但输出/日志/CPU 全静止），"
+    "不是刚开始观察；restart 是看护器允许执行的动作（重启进程并验证），"
+    "wait 只意味着再观望，次数有限。只输出一个 JSON 对象（不要 markdown 代码块、不要多余解释），字段：\n"
+    '  "diagnosis": 一句话诊断（中文）\n'
+    '  "confidence": 0~1 的数字\n'
+    '  "evidence": 数组，每项必须是 [STDOUT_TAIL] 里原样出现的一行文本（没有就给 []）\n'
+    '  "action": 必须从 [ALLOWED_ACTIONS] 里选一个；另外可用 "wait"（先继续观察）、'
+    '"abort"（停止看护转人工）\n'
+    '  "reason": 一句话说明为什么选这个动作'
+)
+
+
+def build_intervention_prompt(job_id: str, kind: str, state: str, rule: str,
+                              probe: dict, thresholds: dict,
+                              restarts_done: int, max_restarts: int,
+                              allowed_actions, spec_summary: str,
+                              stdout_tail: list[str]) -> str:
+    """把任务现场压成一小段给 LLM 的干预指令（~1KB 量级）。"""
+    import json
+    acts = ", ".join(list(allowed_actions) + ["wait", "abort"])
+    lines = [
+        f"[JOB] id={job_id} kind={kind} state={state} rule={rule}",
+        f"[PROBE] {json.dumps(probe, ensure_ascii=False)[:400]}",
+        f"[THRESHOLDS] {json.dumps(thresholds, ensure_ascii=False)}",
+        f"[RESTARTS] {restarts_done}/{max_restarts}",
+        f"[CMD] {spec_summary[:300]}",
+        f"[ALLOWED_ACTIONS] {acts}",
+        "[STDOUT_TAIL]",
+    ]
+    for ln in (stdout_tail or [])[-12:]:
+        lines.append("  " + str(ln)[:200])
+    lines.append("请只输出 JSON 决策。")
+    return "\n".join(lines)
+
+
+def _degrade_decision(reason: str, raw: str = "") -> dict:
+    return {
+        "degraded": True,
+        "action": None,
+        "diagnosis": None,
+        "confidence": 0.0,
+        "evidence": [],
+        "reason": f"degraded: {reason}",
+        "raw": raw or "",
+    }
+
+
+def parse_decision(raw: str, allowed_actions, stdout_tail: list[str] | None = None) -> dict:
+    """解析并核验 LLM 的干预决策。
+
+    - action 必须在 allowed_actions ∪ {wait, abort} 里
+    - evidence 给了就必须能在 stdout 尾部原样找到（对不上 → 降级，交由规则兜底）
+    """
+    import json
+    import re
+    m = re.search(r"\{.*\}", raw or "", re.DOTALL)
+    if not m:
+        return _degrade_decision("unparseable output", raw)
+    try:
+        data = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return _degrade_decision("invalid json", raw)
+
+    allowed = {str(a).strip().lower() for a in allowed_actions} | {"wait", "abort"}
+    action = str(data.get("action") or "").strip().lower()
+    if action not in allowed:
+        return _degrade_decision(f"action {action!r} not allowed", raw)
+
+    ev = data.get("evidence") or []
+    if isinstance(ev, str):
+        ev = [ev]
+    hay = "\n".join(stdout_tail or [])
+    if ev and hay:
+        matched = any(str(e).strip() and str(e).strip() in hay for e in ev)
+        if not matched:
+            return _degrade_decision("evidence not found in stdout tail", raw)
+    try:
+        conf = float(data.get("confidence", 0))
+    except (TypeError, ValueError):
+        conf = 0.0
+    return {
+        "degraded": False,
+        "action": action,
+        "diagnosis": str(data.get("diagnosis") or ""),
+        "confidence": conf,
+        "evidence": ev,
+        "reason": str(data.get("reason") or ""),
+        "raw": raw or "",
+    }
+
+
+def intervene(job_id: str, kind: str, state: str, rule: str, probe: dict,
+              thresholds: dict, restarts_done: int, max_restarts: int,
+              allowed_actions, spec_summary: str, stdout_tail: list[str],
+              provider=None) -> dict:
+    """把干预指令发给 LLM 并取回决策。
+
+    provider 可为已注册名字，也可直接传 callable(messages)->str。
+    返回 {"provider", "prompt", "raw", "decision"}；无 provider / 调用失败 → 降级。
+    """
+    prompt = build_intervention_prompt(
+        job_id, kind, state, rule, probe, thresholds,
+        restarts_done, max_restarts, allowed_actions, spec_summary, stdout_tail)
+
+    call_fn = None
+    name = None
+    if callable(provider):
+        call_fn, name = provider, getattr(provider, "__name__", "custom")
+    else:
+        name = provider or (next(iter(_PROVIDERS)) if _PROVIDERS else None)
+        if name is not None:
+            call_fn = _PROVIDERS.get(name)
+    if call_fn is None:
+        return {"provider": name, "prompt": prompt, "raw": "",
+                "decision": _degrade_decision("no LLM provider registered")}
+
+    messages = [
+        {"role": "system", "content": _INTERVENE_SYSTEM},
+        {"role": "user", "content": prompt},
+    ]
+    try:
+        raw = call_fn(messages)
+    except Exception as e:  # noqa: BLE001
+        return {"provider": name, "prompt": prompt, "raw": "", "error": str(e),
+                "decision": _degrade_decision(
+                    f"provider error: {type(e).__name__}: {e}")}
+    return {"provider": name, "prompt": prompt, "raw": raw,
+            "decision": parse_decision(raw, allowed_actions, stdout_tail)}

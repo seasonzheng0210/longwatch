@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `watch` 新增 LLM 干预：`--llm-url` 指向 OpenAI 兼容端点后，规则判 `stalled`/`failed` 时把任务现场（探针快照 + 阈值 + 命令 + stdout 尾部，~1KB）作为指令发给 LLM，按其 JSON 决策（`action` ∈ 白名单 ∪ {`wait`,`abort`}，`evidence` 需在 stdout 尾部原样可查）执行并验证；带 `wait` 次数上限与降级回落规则策略；prompt/response 落盘 `jobs/<id>/llm/`、事件流记 `llm.intervene`；`llm.make_http_provider` 纯标准库绕开系统代理
 - 修复 `watch --attach --stdout` 的重启探针失焦：重启后新进程输出落到新的 `restart-*.log`，原 `stdout/log_mtime` 探针仍盯旧日志（已冻结）→ 会把刚拉起的健康实例再次误判 stalled 并连环重启；`act._spawn_logged` 暴露新日志路径，`rounds._do_restart` 成功后把探针切到新日志
 - autopilot 新增无端口长任务看护（`wb-np-<pid>`）：会话 cwd 下的解释器脚本 / ffmpeg 剪辑进程存活 20s 无监听端口也纳入看护与报告（只读观察、不自动重启）；过滤平台 MCP/助手、stdin 内联脚本与有监听子孙的调度进程；新增 `--no-tasks` / `--task-min-age`；报告页新增「无端口」列与计数
 - 修复 autopilot 误接管 stdin 内联脚本解释器（`python -` / 裸解释器 / 仅 flag）：不接管、不重启、在管条目复核退场，重启前二次拦截；杜绝重启成空 REPL 后刷爆日志

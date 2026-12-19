@@ -288,6 +288,16 @@ def cmd_watch(args) -> int:
               f"state={status['state']} rule={v['rule']} "
               f"confidence={v['confidence']}", flush=True)
 
+    # LLM 干预端点（--llm-url）：stalled/failed 时把现场作为指令发给 LLM
+    llm_provider = None
+    if getattr(args, "llm_url", None):
+        from . import llm as llm_mod
+        llm_mod.register_provider("http", llm_mod.make_http_provider(
+            args.llm_url, model=getattr(args, "llm_model", None),
+            timeout=getattr(args, "llm_timeout", 120.0),
+            max_tokens=getattr(args, "llm_max_tokens", 600)))
+        llm_provider = "http"
+
     rounds.watchdog(
         spec, home,
         poll_sec=args.interval,
@@ -296,6 +306,8 @@ def cmd_watch(args) -> int:
         allowed_actions=tuple(a.strip() for a in args.allow.split(",") if a.strip()),
         log_cb=cb,
         tick_cb=tick,
+        llm_provider=llm_provider,
+        llm_max_waits=getattr(args, "llm_max_waits", 2),
     )
     return 0
 
@@ -504,6 +516,15 @@ def main(argv: list[str] | None = None) -> int:
                    help="期望产物 glob（batch：跑完至少匹配 1 个，否则判 artifact_missing）")
     w.add_argument("--progress-file", default=None,
                    help="进度文件路径（watch：mtime 停滞超过 stall 则判 stalled）")
+    w.add_argument("--llm-url", default=None,
+                   help="LLM 干预端点（OpenAI 兼容，如 http://127.0.0.1:8080/v1）："
+                        "任务 stalled/failed 时把现场作为指令发给 LLM，由它给出 action")
+    w.add_argument("--llm-model", default=None, help="传给 LLM 的 model 字段")
+    w.add_argument("--llm-timeout", type=float, default=120.0,
+                   help="请求 LLM 的超时秒数（本地大模型首 token 可能较慢）")
+    w.add_argument("--llm-max-tokens", type=int, default=600)
+    w.add_argument("--llm-max-waits", type=int, default=2,
+                   help="LLM 连续回 wait 的容忍次数，超过后按规则默认策略兜底")
     w.add_argument("cmd", nargs=argparse.REMAINDER)
     w.set_defaults(func=cmd_watch)
 

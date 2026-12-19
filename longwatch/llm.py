@@ -189,6 +189,52 @@ def make_http_provider(base_url: str, *, model: str | None = None,
     return call
 
 
+def make_inbox_provider(inbox_dir: str, *, timeout: float = 300.0,
+                        poll: float = 0.2):
+    """会话内 LLM 干预 provider：把指令写成信箱请求，阻塞等答复文件。
+
+    与 make_http_provider 的区别是「谁来决策」：这里不是本地 HTTP 模型，
+    而是当前会话里的云端 LLM（agent）——它读请求、写决策，人在会话里直接
+    看到干预过程。超时无答复 → 抛 TimeoutError → intervene 降级 → 规则兜底。
+    """
+    def call(messages: list[dict]) -> str:
+        from . import inbox as inbox_mod
+        system = next((m.get("content") or "" for m in messages
+                       if m.get("role") == "system"), "")
+        prompt = next((m.get("content") or "" for m in reversed(messages)
+                       if m.get("role") == "user"), "")
+        meta = parse_prompt_meta(prompt)
+        req = inbox_mod.write_request(
+            inbox_dir,
+            job_id=meta.get("job_id") or "unknown",
+            kind=meta.get("kind", ""), state=meta.get("state", ""),
+            rule=meta.get("rule", ""), system=system, prompt=prompt,
+            allowed_actions=meta.get("allowed_actions") or (),
+            timeout_sec=timeout,
+        )
+        return inbox_mod.wait_response(inbox_dir, req["req_id"],
+                                       timeout=timeout, poll=poll)
+
+    call.__name__ = "inbox"
+    return call
+
+
+def parse_prompt_meta(prompt: str) -> dict:
+    """从 [JOB] / [ALLOWED_ACTIONS] 行取出 job 元数据（供信箱请求带上下文）。"""
+    import re
+    meta: dict = {}
+    m = re.search(r"\[JOB\]\s*id=(\S+)\s+kind=(\S+)\s+state=(\S+)\s+rule=(\S+)",
+                  prompt or "")
+    if m:
+        meta.update(job_id=m.group(1), kind=m.group(2), state=m.group(3),
+                    rule=m.group(4))
+    m2 = re.search(r"\[ALLOWED_ACTIONS\]\s*(.*)", prompt or "")
+    if m2:
+        meta["allowed_actions"] = [x.strip() for x in m2.group(1).split(",")
+                                   if x.strip()]
+    return meta
+
+
 # --------------------------------------------------------------------------- #
 # 干预决策：看护器 stalled/failed 时把现场压成「指令」交给 LLM，由它选动作
 # --------------------------------------------------------------------------- #

@@ -107,6 +107,35 @@ class TestIsWorkBuddyDispatched(unittest.TestCase):
         self.assertTrue(autopilot.is_workbuddy_dispatched(p, {501: p}, wb_home=self.wb_home))
 
 
+    def test_downloader_like_aria2c_excluded_even_with_wb_cwd(self):
+        # 实证：用户自跑的 aria2c RPC（--conf-path）cwd 落在 ~/.workbuddy/<session> 被误接管
+        p = {"pid": 6001, "ppid": 1, "name": "aria2c.exe",
+             "exe": r"C:\Users\Administrator\aria2\aria2c.exe",
+             "cmdline": [r"C:\Users\Administrator\aria2\aria2c.exe",
+                         "--conf-path=C:\\Users\\Administrator\\aria2\\conf\\aria2.conf"],
+             "cwd": os.path.join(self.wb_home, "2026-12-19-14-42-04")}
+        self.assertFalse(autopilot.is_workbuddy_dispatched(
+            p, {6001: p}, wb_home=self.wb_home))
+        self.assertFalse(autopilot.entry_still_eligible({
+            "port": 16800, "name": "aria2c.exe",
+            "exe": p["exe"], "argv": p["cmdline"],
+            "cwd": os.path.join(self.wb_home, "2026-12-19-14-42-04")},
+            wb_home=self.wb_home))
+        self.assertTrue(autopilot._helper_like(p))
+        # aria2 的 python 包装（pythonw .../aria2/launcher.py，监听 RPC 端口 8201）
+        q = {"pid": 6002, "ppid": 1, "name": "pythonw.exe",
+             "exe": r"C:\Python314\pythonw.exe",
+             "cmdline": [r"C:\Python314\pythonw.exe",
+                         "C:/Users/Administrator/aria2/launcher.py"],
+             "cwd": os.path.join(self.wb_home, "2026-12-19-14-42-04")}
+        self.assertTrue(autopilot._is_downloader(q))
+        self.assertFalse(autopilot.is_workbuddy_dispatched(
+            q, {6002: q}, wb_home=self.wb_home))
+        self.assertFalse(autopilot.entry_still_eligible({
+            "port": 8201, "name": "pythonw.exe", "exe": q["exe"],
+            "argv": q["cmdline"], "cwd": q["cwd"]}, wb_home=self.wb_home))
+
+
 class TestDiscoverListening(unittest.TestCase):
     def setUp(self):
         self.procs, self.listening = _tree()

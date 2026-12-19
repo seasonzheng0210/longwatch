@@ -205,6 +205,7 @@ longwatch act    <job_id> --action=restart
 longwatch explain <job_id>
 longwatch doctor
 longwatch discover [--root cursor] [--attach]
+longwatch inbox wait|list|show|reply     # 会话内 LLM 干预信箱
 longwatch prune
 ```
 
@@ -223,6 +224,27 @@ longwatch watch --kind=watch --stall=12 \
 - **语义**：`wait` 继续观察，最多容忍 `--llm-max-waits`（默认 2）轮后按平台默认策略兜底；`abort` 停止看护转人工。
 - **平台边界**：重试上限与退避仍由 `--max-restarts` / `--backoff` 决定，不由 LLM 决定；动作后必须过验证才算成功。
 
+### 会话内云端 LLM 干预（`--llm-inbox`，人直接看得见）
+
+不想另起本地模型时，让**当前会话里的 agent（云端 LLM）**来决策——它读请求、给判断、落答复，整个过程就发生在对话里：
+
+```bash
+# 终端 A：看护任务，异常时把「指令」落到信箱并等答复（最多等 --llm-timeout 秒）
+longwatch watch --kind=watch --stall=12 --llm-inbox --llm-timeout=600 -- python task.py
+
+# 会话里（agent 的后台等待任务）：阻塞到信箱出现待处置请求，输出请求全文
+longwatch inbox wait --timeout 900
+# → 读现场后写回决策（action ∈ 白名单 ∪ {wait, abort}；evidence 须在 stdout 尾部原样可查）
+longwatch inbox reply <req_id> --action restart --confidence 0.9 \
+  --diagnosis "卡在第 5/9 段" --reason "进程活着但无活性信号" \
+  --evidence "开始第 5/9 段渲染 ..."
+```
+
+- **信箱**：`~/.longwatch/inbox/`，`<req_id>.req.json`（请求，含现场指令全文）与 `<req_id>.resp.json`（答复）。`longwatch inbox list` / `show <req_id>` 查看。
+- **超时兜底**：`--llm-timeout` 内没人答复 → 记为降级 → 回落规则策略（`restart`）。不会因为没人理就放着不管。
+- **同一套核验**：答复照样走 `parse_decision`（动作白名单 + 证据在 stdout 尾部原样匹配），不合格降级。
+- **审计**：与 `--llm-url` 相同——`jobs/<id>/llm/*-prompt.txt|response.txt` + 事件流 `type=llm.intervene, provider=inbox`。
+
 ## 自动看护：零配置、不写死端口
 
 `longwatch.autopilot` 每 5 秒扫描本机 TCP LISTENING 端口并自动接管**属于任务的服务**：
@@ -231,7 +253,7 @@ longwatch watch --kind=watch --stall=12 \
    - `cmdline / exe / cwd` 指向 `~/.workbuddy`；
    - `exe` 或 `cwd` 位于某个会话的工作目录下（取自 `workbuddy.db` 的 `sessions.cwd`，60s 缓存）；
    - **解释器**（python / node / deno / bun / ruby / php）跑的脚本服务，且父链能回溯到宿主根进程（如 `WorkBuddy-app.exe`，经 bash 也算）。
-2. **排除**：`Program Files` / `Windows` / `ProgramData` 下的第三方程序（QQLive、浏览器、aria2c 等即便父链经过宿主也不认）、宿主内置扩展与基础设施、longwatch 自身、已被 `guard.json` 或存活看护器覆盖的端口。**已在管条目每轮复核，不合格的退场——只放弃看护，不杀进程。**
+2. **排除**：`Program Files` / `Windows` / `ProgramData` 下的第三方程序（QQLive、浏览器、aria2c 等即便父链经过宿主也不认）、下载器（`aria2c` / `aria2/launcher.py` / qBittorrent / Transmission，按进程名、exe、argv0 或命令行标记判定）、宿主内置扩展与基础设施、longwatch 自身、已被 `guard.json` 或存活看护器覆盖的端口。**已在管条目每轮复核，不合格的退场——只放弃看护，不杀进程。**
 3. **接管**：每个监听端口对应一个 job `wb-<port>`（同一进程多个端口只接管最小端口），记录完整 `argv` 以便重启；状态照常写入 `~/.longwatch/jobs/`，MCP 可见。
 4. **自愈**：进程死 / 端口不通 → kill 旧实例 → 等端口释放 → 按 `argv` 重启 → 验证新 pid 存活且端口属于它；`exit 0`（主动结束）或重启达上限（默认 3 次）→ **退场**归档到 `retired_jobs/`。
 5. **无端口长任务也纳入**（剪辑 / 转码 / 批处理脚本）：会话 cwd 下存活超过 20 秒、**没有监听端口**的「解释器 + 可重放脚本参数」或 `ffmpeg` 进程 → 接管为 `wb-np-<pid>`，只做 pid 存活观察（存活即 `healthy`，退出即退场，**不自动重启**，避免重跑剪辑重复产出）；报告页以「无端口」列示。平台内置 MCP / 助手（`mcp_server`、`xhs_rag.cli mcp`、browser-mcp、sheetagent 等）、`python -` stdin 内联脚本、shell 包装、有监听子孙的调度进程不纳入；`--no-tasks` 可关闭，`--task-min-age` 调整门槛。
@@ -318,7 +340,7 @@ longwatch/
 python -m unittest discover -s tests
 ```
 
-179 tests（178 passed + 1 skipped，POSIX 专属用例在 Windows 跳过），覆盖探针 / 分诊 / 动作闭环、MCP 协议、watchdog 自动复活、daemon 降级、`--expect-artifact` 端到端、discover 进程树发现、autopilot（判定 / 第三方排除 / 接管 / 重启验证 / 退场归档 / 多端口去重 / 在管复核）、实时报告（摘要提取 / 会话归属 / HTML 转义 / HTTP 路由）、LLM 干预（指令构造 / 决策解析与证据核验 / restart·wait·降级三分支）与安装器。
+186 tests（185 passed + 1 skipped，POSIX 专属用例在 Windows 跳过），覆盖探针 / 分诊 / 动作闭环、MCP 协议、watchdog 自动复活、daemon 降级、`--expect-artifact` 端到端、discover 进程树发现、autopilot（判定 / 第三方排除 / 接管 / 重启验证 / 退场归档 / 多端口去重 / 在管复核）、实时报告（摘要提取 / 会话归属 / HTML 转义 / HTTP 路由）、LLM 干预（指令构造 / 决策解析与证据核验 / restart·wait·降级三分支 / 会话信箱端到端）与安装器。
 
 ## 与现有方案的区别
 

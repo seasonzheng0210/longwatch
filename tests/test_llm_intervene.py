@@ -7,12 +7,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from longwatch import llm, rounds
+from longwatch import cli, inbox, llm, rounds
 
 
 class TestDecisionParsing(unittest.TestCase):
@@ -229,6 +230,169 @@ class TestWatchdogWithLLM(unittest.TestCase):
             self.assertNotEqual(new_pid, p.pid)
         finally:
             self._cleanup(home, p.pid, new_pid)
+
+
+class TestInboxSession(unittest.TestCase):
+    """会话内云端 LLM 干预：看护器落请求 → 会话 agent 写答复 → 看护器执行。"""
+
+    def _inbox(self) -> str:
+        d = tempfile.mkdtemp(prefix="lw-inbox-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        return d
+
+    def test_provider_roundtrip_with_threaded_responder(self):
+        d = self._inbox()
+        prov = llm.make_inbox_provider(d, timeout=10.0, poll=0.05)
+        got = {}
+
+        def responder():
+            req = inbox.wait_for_request(d, timeout=5.0, poll=0.05)
+            got["req"] = req
+            inbox.write_response(d, req["req_id"], {
+                "action": "restart", "confidence": 0.9,
+                "diagnosis": "卡在第 5 段", "reason": "无活性信号",
+                "evidence": ["[task] progress 5/9"], "by": "session-llm"})
+
+        t = threading.Thread(target=responder, daemon=True)
+        t.start()
+        res = llm.intervene(
+            "job-x", "watch", "stalled", "watch.stalled",
+            {"pid_alive": True}, {"stall_sec": 12}, 0, 2, ("restart",),
+            "bash -c loop", ["[task] progress 5/9"], provider=prov)
+        t.join(timeout=5)
+        self.assertEqual(res["provider"], "inbox")
+        self.assertFalse(res["decision"]["degraded"], res)
+        self.assertEqual(res["decision"]["action"], "restart")
+        self.assertEqual(got["req"]["job_id"], "job-x")
+        self.assertEqual(got["req"]["state"], "stalled")
+        self.assertEqual(got["req"]["allowed_actions"], ["restart", "wait", "abort"])
+        self.assertIn("[STDOUT_TAIL]", got["req"]["prompt"])
+        self.assertIn("JSON", got["req"]["system"])
+
+    def test_provider_timeout_raises_and_degrades(self):
+        d = self._inbox()
+        prov = llm.make_inbox_provider(d, timeout=0.3, poll=0.05)
+        res = llm.intervene(
+            "job-t", "watch", "stalled", "watch.stalled",
+            {"pid_alive": True}, {"stall_sec": 12}, 0, 2, ("restart",),
+            "bash -c loop", ["[task] x"], provider=prov)
+        self.assertTrue(res["decision"]["degraded"])
+        self.assertIn("not answered within", res.get("error", ""))
+        self.assertIn("TimeoutError", res["decision"]["reason"])
+        reqs = inbox.list_requests(d)
+        self.assertEqual(len(reqs), 1)
+        self.assertEqual(reqs[0]["_status"], inbox.STATUS_EXPIRED)
+
+    def test_cli_reply_validates_action_and_duplicate(self):
+        d = self._inbox()
+        req = inbox.write_request(d, job_id="demo", kind="watch", state="stalled",
+                                  rule="watch.stalled", prompt="[JOB] id=demo kind=watch "
+                                  "state=stalled rule=watch.stalled\n[ALLOWED_ACTIONS] restart, wait, abort",
+                                  allowed_actions=["restart"], timeout_sec=60)
+        # 不在白名单的动作被拒（rc=2），不写答复
+        rc = cli.main(["inbox", "--inbox-dir", d, "reply", req["req_id"],
+                       "--action", "kill_foreign_listener"])
+        self.assertEqual(rc, 2)
+        self.assertIsNone(inbox.read_response(d, req["req_id"]))
+        # 合法动作
+        rc = cli.main(["inbox", "--inbox-dir", d, "reply", req["req_id"],
+                       "--action", "restart", "--confidence", "0.85",
+                       "--diagnosis", "停滞", "--reason", "重启",
+                       "--evidence", "[task] progress 5/9"])
+        self.assertEqual(rc, 0)
+        resp = inbox.read_response(d, req["req_id"])
+        self.assertEqual(resp["action"], "restart")
+        self.assertEqual(resp["by"], "session-llm")
+        self.assertEqual(resp["evidence"], ["[task] progress 5/9"])
+        # 重复答复被拒
+        rc = cli.main(["inbox", "--inbox-dir", d, "reply", req["req_id"],
+                       "--action", "wait"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(inbox.status_of(req, d), inbox.STATUS_ANSWERED)
+
+    def test_cli_wait_returns_pending_and_times_out(self):
+        d = self._inbox()
+        self.assertEqual(cli.main(["inbox", "--inbox-dir", d, "wait",
+                                   "--timeout", "0.2", "--poll", "0.05"]), 1)
+        req = inbox.write_request(d, job_id="demo2", kind="watch", state="stalled",
+                                  rule="watch.stalled", prompt="[JOB] x",
+                                  allowed_actions=["restart"], timeout_sec=60)
+        self.assertEqual(cli.main(["inbox", "--inbox-dir", d, "wait",
+                                   "--timeout", "2", "--poll", "0.05"]), 0)
+        # 已答复的不再算 pending
+        inbox.write_response(d, req["req_id"], {"action": "wait", "confidence": 0.4})
+        self.assertEqual(cli.main(["inbox", "--inbox-dir", d, "wait",
+                                   "--timeout", "0.2", "--poll", "0.05"]), 1)
+
+    def test_watchdog_exits_when_task_finishes(self):
+        home = tempfile.mkdtemp(prefix="lw-wd-fin-")
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.8)"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        spec = {"job_id": "wd-fin", "kind": "watch",
+                "argv": [sys.executable, "-c", "import time; time.sleep(0.8)"],
+                "cwd": os.getcwd(), "probes": {"pid": p.pid},
+                "thresholds": {"stall_sec": 60, "startup_grace_sec": 0}}
+        logs = []
+        job = rounds.watchdog(spec, home, poll_sec=0.2, max_restarts=2,
+                              backoff_sec=0.2, allowed_actions=("restart",),
+                              log_cb=logs.append, max_ticks=100)
+        p.wait(timeout=5)
+        self.assertEqual(job.state, "finished")
+        self.assertTrue(any("任务已正常结束" in m for m in logs), logs)
+        self.assertFalse(any("触发 restart" in m for m in logs), logs)
+
+    def test_watchdog_with_inbox_provider_restarts(self):
+        home = tempfile.mkdtemp(prefix="lw-llm-inbox-wd-")
+        inbox_d = self._inbox()
+        log = os.path.join(home, "task.log")
+        with open(log, "w", encoding="utf-8") as f:
+            f.write("[task] boot ok\n")
+        old = time.time() - 120
+        os.utime(log, (old, old))
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        spec = {
+            "job_id": "inbox-wd-test", "kind": "watch",
+            "argv": [sys.executable, "-c", "import time; time.sleep(60)"],
+            "cwd": os.getcwd(),
+            "probes": {"pid": p.pid, "stdout": log, "log_mtime": log},
+            "thresholds": {"stall_sec": 2, "startup_grace_sec": 0},
+        }
+        logs = []
+        prov = llm.make_inbox_provider(inbox_d, timeout=10.0, poll=0.05)
+
+        def responder():
+            req = inbox.wait_for_request(inbox_d, timeout=8.0, poll=0.05)
+            if req:
+                inbox.write_response(inbox_d, req["req_id"], {
+                    "action": "restart", "confidence": 0.9,
+                    "diagnosis": "任务只有启动行无后续输出", "reason": "重启尝试恢复",
+                    "evidence": ["[task] boot ok"], "by": "session-llm"})
+
+        t = threading.Thread(target=responder, daemon=True)
+        t.start()
+        new_pid = None
+        try:
+            rounds.watchdog(spec, home, poll_sec=0.2, max_restarts=1,
+                            backoff_sec=0.2, allowed_actions=("restart",),
+                            log_cb=logs.append, max_ticks=4, llm_provider=prov)
+            new_pid = spec["probes"].get("pid")
+            t.join(timeout=5)
+            self.assertNotEqual(new_pid, p.pid, "应按信箱决策重启出新 pid")
+            self.assertTrue(any("action=restart" in m for m in logs), logs)
+            evs = [json.loads(ln) for ln in open(
+                os.path.join(home, "jobs", "inbox-wd-test", "events.jsonl"),
+                encoding="utf-8") if ln.strip()]
+            llm_evs = [e for e in evs if e.get("type") == "llm.intervene"]
+            self.assertEqual(llm_evs[0]["llm"]["provider"], "inbox")
+            self.assertEqual(llm_evs[0]["llm"]["action"], "restart")
+        finally:
+            for pid in (p.pid, new_pid):
+                if pid:
+                    subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                                   capture_output=True)
+            shutil.rmtree(home, ignore_errors=True)
 
 
 if __name__ == "__main__":

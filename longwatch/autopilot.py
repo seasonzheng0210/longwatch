@@ -80,6 +80,26 @@ _INTERP_NAMES = frozenset({
     "python.exe", "python3.exe", "pythonw.exe", "py.exe", "pyw.exe",
     "node.exe", "node", "deno.exe", "bun.exe", "ruby.exe", "php.exe",
 })
+# 用户自跑的下载器 / 传输守护（aria2c RPC 等）：不是会话长任务，不纳管、不看护
+_DOWNLOADER_TOOLS = frozenset({
+    "aria2c.exe", "aria2c", "qbittorrent.exe", "transmission-daemon.exe",
+    "transmission-daemon", "motrix.exe",
+})
+# 命令行标记：aria2 的 launcher.py 包装（pythonw .../aria2/launcher.py）也算下载器
+_DOWNLOADER_MARKERS = ("aria2c", "/aria2/", "qbittorrent", "transmission-daemon")
+
+
+def _is_downloader(proc: dict) -> bool:
+    """下载器进程（按进程名 / exe / argv0 / 命令行标记判定）。"""
+    name = (proc.get("name") or "").lower()
+    exe = _norm(proc.get("exe"))
+    base = exe.rsplit("/", 1)[-1] if exe else ""
+    argv = proc.get("argv") or proc.get("cmdline") or []
+    argv0 = _norm(str(argv[0])).rsplit("/", 1)[-1] if argv else ""
+    cmd = _norm(" ".join(str(x) for x in argv))
+    return (name in _DOWNLOADER_TOOLS or base in _DOWNLOADER_TOOLS
+            or argv0 in _DOWNLOADER_TOOLS
+            or any(m in cmd for m in _DOWNLOADER_MARKERS))
 
 _CWDS_CACHE: dict[str, object] = {"at": 0.0, "cwds": set()}
 
@@ -168,6 +188,8 @@ def _helper_like(proc: dict) -> bool:
     """平台 MCP server / 内置助手（browser-mcp、cua、sheetagent、videocut mcp…）不算业务任务。"""
     cmd = _norm(" ".join(proc.get("cmdline") or proc.get("argv") or []))
     exe = _norm(proc.get("exe"))
+    if _is_downloader(proc):
+        return True
     if any(m in cmd for m in _SELF_MARKERS):
         return True
     if "/.workbuddy/plugins/" in cmd or "/.workbuddy/plugins/" in exe:
@@ -400,6 +422,8 @@ def is_workbuddy_dispatched(proc: dict, procs: dict[int, dict],
 
     if not name or name in roots_l or name in excludes:
         return False
+    if _is_downloader(proc):
+        return False
     if _is_stdin_interpreter(proc):
         return False
 
@@ -451,6 +475,8 @@ def entry_still_eligible(entry: dict, wb_home: str | None = None) -> bool:
         return portless_entry_eligible(entry)
     name = (entry.get("name") or "").lower()
     if name in {n.lower() for n in discover.DEFAULT_EXCLUDES}:
+        return False
+    if _is_downloader(entry):
         return False
     if _is_stdin_interpreter(entry):
         return False

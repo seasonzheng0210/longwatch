@@ -297,6 +297,16 @@ def cmd_watch(args) -> int:
             timeout=getattr(args, "llm_timeout", 120.0),
             max_tokens=getattr(args, "llm_max_tokens", 600)))
         llm_provider = "http"
+    elif getattr(args, "llm_inbox", False):
+        # 会话内云端 LLM 干预：指令落信箱，等会话里的 agent 写答复
+        from . import inbox as inbox_mod
+        from . import llm as llm_mod
+        inbox_dir = getattr(args, "llm_inbox_dir", None) or inbox_mod.default_inbox_dir()
+        os.makedirs(inbox_dir, exist_ok=True)
+        print(f"[{time.strftime('%H:%M:%S')}] LLM 干预走会话信箱：{inbox_dir}"
+              f"（超时 {getattr(args, 'llm_timeout', 120.0)}s）", flush=True)
+        llm_provider = llm_mod.make_inbox_provider(
+            inbox_dir, timeout=getattr(args, "llm_timeout", 120.0))
 
     rounds.watchdog(
         spec, home,
@@ -310,6 +320,107 @@ def cmd_watch(args) -> int:
         llm_max_waits=getattr(args, "llm_max_waits", 2),
     )
     return 0
+
+
+def _print_inbox_request(r: dict) -> None:
+    """打印一条信箱请求（给会话里的 agent / 人看：现场 + 可选动作 + 答复命令）。"""
+    import datetime
+    left = max(0, int(float(r.get("expires_at") or 0) - time.time()))
+    allowed = list(dict.fromkeys(list(r.get("allowed_actions") or []) + ["wait", "abort"]))
+    bar = "=" * 72
+    print(bar)
+    print("[longwatch inbox] 有一条待处置的 LLM 干预请求")
+    print(f"req_id : {r.get('req_id')}")
+    print(f"job    : {r.get('job_id')}  kind={r.get('kind')} state={r.get('state')} "
+          f"rule={r.get('rule')}")
+    print(f"创建   : {r.get('created_at')}   过期 : 还剩 {left}s")
+    print(bar)
+    print(r.get("prompt", ""))
+    print("-" * 72)
+    print("答复命令（action 可选：" + ", ".join(allowed) + "）：")
+    print(f'  longwatch inbox reply {r.get("req_id")} --action restart '
+          f'--confidence 0.9 --diagnosis "..." --reason "..." --evidence "日志原文"')
+    print(bar)
+
+
+def cmd_inbox(args) -> int:
+    """会话内 LLM 干预信箱：wait / list / show / reply。"""
+    from . import inbox as inbox_mod
+    d = getattr(args, "inbox_dir", None) or inbox_mod.default_inbox_dir()
+    sub = args.inbox_cmd
+
+    if sub == "list":
+        reqs = inbox_mod.list_requests(d)
+        if args.json:
+            print(json.dumps(reqs, ensure_ascii=False, indent=2))
+            return 0
+        if not reqs:
+            print(f"inbox 为空: {d}")
+            return 0
+        for r in reqs:
+            extra = f" action={r['_action']}" if r.get("_action") else ""
+            print(f"{r.get('req_id'):54} {r.get('_status'):8}{extra} "
+                  f"job={r.get('job_id')} state={r.get('state')} rule={r.get('rule')}")
+        return 0
+
+    if sub == "show":
+        r = inbox_mod.get_request(d, args.req_id)
+        if r is None:
+            print(f"no such request: {args.req_id}", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(r, ensure_ascii=False, indent=2))
+            return 0
+        _print_inbox_request(r)
+        resp = r.get("_response")
+        if resp:
+            print("已答复: " + json.dumps(resp, ensure_ascii=False))
+        else:
+            print(f"状态: {r.get('_status')}")
+        return 0
+
+    if sub == "wait":
+        req = inbox_mod.wait_for_request(d, timeout=args.timeout, poll=args.poll)
+        if req is None:
+            print(f"[longwatch inbox] {args.timeout:.0f}s 内没有新的待处置请求", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(req, ensure_ascii=False, indent=2))
+        else:
+            _print_inbox_request(req)
+        return 0
+
+    if sub == "reply":
+        req = inbox_mod.get_request(d, args.req_id)
+        if req is None:
+            print(f"no such request: {args.req_id}", file=sys.stderr)
+            return 1
+        action = (args.action or "").strip().lower()
+        allowed = {str(a).strip().lower() for a in (req.get("allowed_actions") or [])} \
+            | {"wait", "abort"}
+        if action not in allowed:
+            print(f"action {action!r} 不在允许集合 {sorted(allowed)} 内"
+                  f"（确要写用 --force）", file=sys.stderr)
+            if not getattr(args, "force", False):
+                return 2
+        decision = {
+            "action": action,
+            "confidence": args.confidence,
+            "diagnosis": args.diagnosis or "",
+            "reason": args.reason or "",
+            "evidence": list(args.evidence or []),
+        }
+        try:
+            resp = inbox_mod.write_response(d, args.req_id, decision,
+                                            by=args.by, force=args.force)
+        except RuntimeError as e:
+            print(str(e), file=sys.stderr)
+            return 2
+        print(json.dumps(resp, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"unknown inbox subcommand: {sub}", file=sys.stderr)
+    return 2
 
 
 def cmd_explain(args) -> int:
@@ -525,8 +636,44 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--llm-max-tokens", type=int, default=600)
     w.add_argument("--llm-max-waits", type=int, default=2,
                    help="LLM 连续回 wait 的容忍次数，超过后按规则默认策略兜底")
+    w.add_argument("--llm-inbox", action="store_true",
+                   help="会话内云端 LLM 干预：把现场落成信箱请求（~/.longwatch/inbox），"
+                        "等会话里的 agent 用 `longwatch inbox reply` 写回决策")
+    w.add_argument("--llm-inbox-dir", default=None,
+                   help="信箱目录（默认 ~/.longwatch/inbox）")
     w.add_argument("cmd", nargs=argparse.REMAINDER)
     w.set_defaults(func=cmd_watch)
+
+    ib = sub.add_parser("inbox", help="会话内 LLM 干预信箱：wait / list / show / reply")
+    ib.add_argument("--inbox-dir", default=None, help="信箱目录（默认 ~/.longwatch/inbox）")
+    ibsub = ib.add_subparsers(dest="inbox_cmd", required=True)
+
+    ibw = ibsub.add_parser("wait", help="阻塞直到出现待处置请求（供会话 agent 后台等待）")
+    ibw.add_argument("--timeout", type=float, default=0.0,
+                     help="最多等多少秒（0=一直等）")
+    ibw.add_argument("--poll", type=float, default=1.0)
+    ibw.add_argument("--json", action="store_true")
+
+    ibl = ibsub.add_parser("list", help="列出信箱请求")
+    ibl.add_argument("--json", action="store_true")
+
+    ibs = ibsub.add_parser("show", help="查看一条请求全文 / 答复")
+    ibs.add_argument("req_id")
+    ibs.add_argument("--json", action="store_true")
+
+    ibr = ibsub.add_parser("reply", help="对一条请求写回决策")
+    ibr.add_argument("req_id")
+    ibr.add_argument("--action", required=True)
+    ibr.add_argument("--confidence", type=float, default=0.8)
+    ibr.add_argument("--diagnosis", default="")
+    ibr.add_argument("--reason", default="")
+    ibr.add_argument("--evidence", action="append", default=[],
+                     help="日志原文证据（必须能在 stdout 尾部原样找到），可重复")
+    ibr.add_argument("--by", default="session-llm")
+    ibr.add_argument("--force", action="store_true",
+                     help="覆盖已有答复 / 跳过动作白名单校验")
+
+    ib.set_defaults(func=cmd_inbox)
 
     t = sub.add_parser("tail", help="读任务日志尾部 + 归一化摘要")
     t.add_argument("job_id")

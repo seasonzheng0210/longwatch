@@ -295,6 +295,11 @@ def watchdog(spec: dict, home: str, poll_sec: float = 5.0,
             llm_episode_action = None
             llm_waits = 0
 
+        # 任务已正常结束（exit 0）→ 看护目的达成，停止常驻（否则 finished 后空转刷状态）
+        if status.get("state") == "finished":
+            _log(log_cb, "[watchdog] 任务已正常结束（exit 0），停止看护")
+            break
+
         # ---- LLM 干预：把任务现场作为「指令」发给 LLM，由它给出 action ----
         if needs and llm_provider is not None and escalated_rule != rule:
             escalated_rule = rule

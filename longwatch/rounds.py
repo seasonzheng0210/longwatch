@@ -355,7 +355,16 @@ def _do_restart(spec: dict, action: str, home: str | None = None) -> int | None:
         result = act._t1_kill_foreign(ctx)
     else:
         return None
-    return result.get("pid")
+    new_pid = result.get("pid")
+    # 重启后的新进程把输出写进新的 restart 日志；stdout 探针若仍指向旧日志（已冻结），
+    # 会把刚拉起来的新实例误判成 stalled 并继续重启。这里把探针切到新日志。
+    new_log = ctx.get("spawned_log_path")
+    if new_pid and new_log:
+        probes = spec.setdefault("probes", {})
+        if probes.get("stdout"):
+            probes["stdout"] = new_log
+            probes["log_mtime"] = new_log
+    return new_pid
 
 
 def _verify_restart(spec: dict, log_cb=None) -> bool:

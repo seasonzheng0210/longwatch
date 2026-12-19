@@ -79,13 +79,18 @@ def _spawn_logged(ctx: dict, argv: list[str], tag: str) -> subprocess.Popen | No
         return None
     log_dir = ctx.get("log_dir")
     fo = None
+    log_path = None
     if log_dir:
         try:
             os.makedirs(log_dir, exist_ok=True)
-            path = os.path.join(log_dir, f"restart-{tag}-{int(time.time() * 1000)}.log")
-            fo = open(path, "ab")
+            log_path = os.path.join(log_dir, f"restart-{tag}-{int(time.time() * 1000)}.log")
+            fo = open(log_path, "ab")
         except OSError:
             fo = None
+            log_path = None
+    if log_path:
+        # 供看护器把 stdout/log_mtime 探针切到新进程的日志，否则探针还盯着旧日志
+        ctx["spawned_log_path"] = log_path
 
     def _once() -> subprocess.Popen:
         return daemon.spawn_child(argv, cwd=ctx.get("cwd"),

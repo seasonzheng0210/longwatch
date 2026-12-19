@@ -61,6 +61,42 @@ class TestWatchdog(unittest.TestCase):
                 except Exception:
                     pass
 
+    def test_restart_repoints_stdout_probe_to_new_log(self):
+        """重启后 stdout/log_mtime 探针必须切到新进程的 restart 日志（否则新实例被误判 stalled）。"""
+        import shutil
+        import tempfile
+        tmp_home = tempfile.mkdtemp(prefix="lw-wd-repoint-")
+        old_log = os.path.join(tmp_home, "old.log")
+        with open(old_log, "w", encoding="utf-8") as f:
+            f.write("old\n")
+        code = "import time; time.sleep(30)"
+        spec = {
+            "job_id": "wd-repoint-test",
+            "kind": "watch",
+            "argv": [sys.executable, "-c", code],
+            "cwd": os.getcwd(),
+            "probes": {"pid": None, "stdout": old_log, "log_mtime": old_log},
+        }
+        old = subprocess.Popen([sys.executable, "-c", code])
+        spec["probes"]["pid"] = old.pid
+        new_pid = None
+        try:
+            new_pid = rounds._do_restart(spec, "restart", home=tmp_home)
+            self.assertIsNotNone(new_pid)
+            self.assertTrue(vitals.pid_alive(new_pid))
+            new_log = spec["probes"]["stdout"]
+            self.assertNotEqual(new_log, old_log)
+            self.assertEqual(spec["probes"]["log_mtime"], new_log)
+            self.assertTrue(os.path.isfile(new_log))
+            self.assertTrue(os.path.abspath(new_log).startswith(
+                os.path.abspath(os.path.join(tmp_home, "logs"))))
+        finally:
+            for pid in (old.pid, new_pid):
+                if pid:
+                    subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                                   capture_output=True)
+            shutil.rmtree(tmp_home, ignore_errors=True)
+
     def test_watchdog_recovers_from_failure(self):
         """端到端：服务 failed → watchdog 自动重启 → 恢复 healthy。
 
